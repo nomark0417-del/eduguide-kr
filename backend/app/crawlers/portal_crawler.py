@@ -1,3 +1,4 @@
+import asyncio
 import datetime as dt
 import hashlib
 import io
@@ -7,7 +8,7 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
-from urllib.parse import parse_qs, unquote_plus, urlencode, urljoin, urlparse
+from urllib.parse import parse_qs, unquote_plus, urlencode, urljoin, urlparse, urlunparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -23,11 +24,12 @@ POST_DETAIL_PATTERNS = (
     "bbsview",
     "boardview",
     "view.do",
-    "subview.do",
     "bd_selectbbs.do",
     "view.jbe",
     "view.jje",
     "viewrenew.do",
+    "board.php?mode=view",
+    "mode=view",
     "nttsn=",
     "boardseq=",
     "nttid=",
@@ -211,6 +213,31 @@ def extract_links_from_html(
     return discovered
 
 
+def build_paginated_board_url(board_url: str, page: int) -> str:
+    """Construct page 2+ URL for each Korean education CMS pagination convention."""
+    if page <= 1:
+        return board_url
+
+    parsed = urlparse(board_url)
+    lower_path = parsed.path.lower()
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+
+    if "boardcnts/list" in lower_path:
+        qs["page"] = [str(page)]
+        qs.setdefault("type", ["default"])
+    elif "selectnttlist.do" in lower_path:
+        qs["currPage"] = [str(page)]
+    elif "bd_selectbbslist.do" in lower_path:
+        qs["q_currPage"] = [str(page)]
+    elif "list.jje" in lower_path or "list.jbe" in lower_path:
+        qs["startPage"] = [str(page)]
+    else:
+        qs["page"] = [str(page)]
+
+    new_query = urlencode(qs, doseq=True)
+    return urlunparse(parsed._replace(query=new_query))
+
+
 def extract_post_links_from_html(
     html: str,
     base_url: str,
@@ -218,16 +245,25 @@ def extract_post_links_from_html(
 ) -> List[tuple[str, str]]:
     """Extract detail-page URLs and titles from Korean education office CMS list pages."""
     soup = BeautifulSoup(html, "html.parser")
-    posts: List[tuple[str, str]] = []
-    seen_urls: set[str] = set()
+    native_posts: List[tuple[str, str]] = []
+    fallback_posts: List[tuple[str, str]] = []
+    seen_native: set[str] = set()
+    seen_fallback: set[str] = set()
     parsed_base = urlparse(base_url)
+    base_lower = base_url.lower()
     base_qs = parse_qs(parsed_base.query)
+
+    is_ntt_list = "selectnttlist.do" in base_lower
+    is_boardcnts_list = "boardcnts/list" in base_lower
+    is_bd_list = "bd_selectbbslist.do" in base_lower
+    prefer_native_only = is_ntt_list or is_boardcnts_list or is_bd_list
 
     for anchor in soup.find_all("a"):
         href = str(anchor.get("href") or "").strip()
         onclick = str(anchor.get("onclick") or "").strip()
         title = " ".join(anchor.get_text(" ", strip=True).split())
         candidate_url: Optional[str] = None
+        is_native = False
 
         # CMS Family 1: boardCnts goView('boardID', 'boardSeq', ...)
         goview_match = re.search(
@@ -235,6 +271,7 @@ def extract_post_links_from_html(
             f"{onclick} {href}",
         )
         if goview_match:
+            is_native = True
             board_id, board_seq = goview_match.group(1), goview_match.group(2)
             base_path = parsed_base.path or "/boardCnts/list.do"
             if "listrenew.do" in base_path.lower():
@@ -262,11 +299,12 @@ def extract_post_links_from_html(
             candidate_url = urljoin(base_url, f"{detail_path}?{urlencode(params)}")
 
         # CMS Family 2: selectNttList.do + data-id="<nttSn>"
-        elif "selectnttlist.do" in base_url.lower() and anchor.get("data-id"):
+        elif is_ntt_list and anchor.get("data-id"):
             if not title:
                 continue
             ntt_sn = str(anchor.get("data-id")).strip()
             if ntt_sn:
+                is_native = True
                 info_base = re.sub(
                     r"selectnttlist\.do",
                     "selectNttInfo.do",
@@ -276,18 +314,22 @@ def extract_post_links_from_html(
                 sep = "&" if "?" in info_base else "?"
                 candidate_url = f"{info_base}{sep}nttSn={ntt_sn}"
 
-        # Standard direct href detail links (BD_selectBbs.do, view.jbe, view.jje, etc.)
+        # Standard direct href detail links (BD_selectBbs.do, view.jbe, view.jje, xboard, etc.)
         elif href and not href.startswith(("#", "javascript:")):
             abs_url = urljoin(base_url, href)
             lower_url = abs_url.lower()
             if not infer_file_format(abs_url):
-                has_data_attr = any(
-                    k in anchor.attrs for k in ("data-ntt", "data-ntt-id", "data-seq")
-                )
-                if has_data_attr or any(
-                    pat in lower_url for pat in POST_DETAIL_PATTERNS
-                ):
+                if is_bd_list and "bd_selectbbs.do" in lower_url:
+                    is_native = True
                     candidate_url = abs_url
+                else:
+                    has_data_attr = any(
+                        k in anchor.attrs for k in ("data-ntt", "data-ntt-id", "data-seq")
+                    )
+                    if has_data_attr or any(
+                        pat in lower_url for pat in POST_DETAIL_PATTERNS
+                    ):
+                        candidate_url = abs_url
 
         if not candidate_url:
             continue
@@ -297,15 +339,33 @@ def extract_post_links_from_html(
         except SecurityPolicyError:
             continue
 
-        if safe_url in seen_urls:
-            continue
-        seen_urls.add(safe_url)
+        if is_native:
+            if safe_url in seen_native:
+                continue
+            seen_native.add(safe_url)
+            native_posts.append((safe_url, title))
+            if prefer_native_only and len(native_posts) >= limit:
+                break
+        else:
+            if safe_url in seen_fallback:
+                continue
+            seen_fallback.add(safe_url)
+            fallback_posts.append((safe_url, title))
+            if not prefer_native_only and len(native_posts) + len(fallback_posts) >= limit:
+                break
 
-        posts.append((safe_url, title))
-        if len(posts) >= limit:
+    if prefer_native_only:
+        return native_posts[:limit] if native_posts else fallback_posts[:limit]
+
+    combined = list(native_posts)
+    combined_seen = set(seen_native)
+    for post in fallback_posts:
+        if len(combined) >= limit:
             break
-
-    return posts
+        if post[0] not in combined_seen:
+            combined_seen.add(post[0])
+            combined.append(post)
+    return combined[:limit]
 
 
 def extract_attachment_links_from_detail_html(
@@ -443,6 +503,8 @@ class PortalCrawler:
         self,
         agency_ids: Optional[List[str]] = None,
         max_docs_per_agency: int = 3,
+        max_pages_per_board: int = 1,
+        delay_seconds: float = 0.0,
     ) -> tuple[List[DiscoveredGuidelineFile], List[str], List[str]]:
         targets = [
             a for a in AGENCIES if not agency_ids or a["id"] in agency_ids
@@ -450,6 +512,7 @@ class PortalCrawler:
         discovered: List[DiscoveredGuidelineFile] = []
         blocked_urls: List[str] = []
         errors: List[str] = []
+        total_pages = max(1, max_pages_per_board)
 
         async with httpx.AsyncClient(
             timeout=self.timeout_seconds,
@@ -468,51 +531,71 @@ class PortalCrawler:
                         continue
 
                     board_name = f"{agency['name']} 공개 자료실"
-                    try:
-                        resp = await client.get(safe_board)
-                        resp.raise_for_status()
-                    except httpx.HTTPError as exc:
-                        errors.append(f"{agency['id']} ({safe_board}): {exc}")
-                        continue
+                    seen_post_urls: set[str] = set()
 
-                    direct_items = extract_links_from_html(
-                        html=resp.text,
-                        base_url=safe_board,
-                        agency_id=agency["id"],
-                        board_name=board_name,
-                        limit=max_docs_per_agency - len(agency_items),
-                    )
-                    for item in direct_items:
-                        if item.file_url not in seen_file_urls:
-                            seen_file_urls.add(item.file_url)
-                            agency_items.append(item)
+                    for page_num in range(1, total_pages + 1):
+                        if len(agency_items) >= max_docs_per_agency:
+                            break
+                        page_url = build_paginated_board_url(safe_board, page_num)
+                        if delay_seconds > 0 and page_num > 1:
+                            await asyncio.sleep(delay_seconds)
+                        try:
+                            resp = await client.get(page_url)
+                            resp.raise_for_status()
+                        except Exception as exc:
+                            errors.append(f"{agency['id']} ({page_url}): {exc}")
+                            break
 
-                    if len(agency_items) < max_docs_per_agency:
-                        post_links = extract_post_links_from_html(
+                        found_new_on_page = False
+                        direct_items = extract_links_from_html(
                             html=resp.text,
-                            base_url=safe_board,
-                            limit=max_docs_per_agency * 2,
+                            base_url=page_url,
+                            agency_id=agency["id"],
+                            board_name=board_name,
+                            limit=max_docs_per_agency - len(agency_items),
                         )
-                        for post_url, post_title in post_links:
-                            if len(agency_items) >= max_docs_per_agency:
-                                break
-                            try:
-                                detail_resp = await client.get(post_url)
-                                detail_resp.raise_for_status()
-                                detail_items = extract_attachment_links_from_detail_html(
-                                    html=detail_resp.text,
-                                    base_url=post_url,
-                                    agency_id=agency["id"],
-                                    board_name=board_name,
-                                    post_title=post_title,
-                                    limit=max_docs_per_agency - len(agency_items),
-                                )
-                                for item in detail_items:
-                                    if item.file_url not in seen_file_urls:
-                                        seen_file_urls.add(item.file_url)
-                                        agency_items.append(item)
-                            except httpx.HTTPError as exc:
-                                errors.append(f"{agency['id']} 상세({post_url}): {exc}")
+                        for item in direct_items:
+                            if item.file_url not in seen_file_urls:
+                                seen_file_urls.add(item.file_url)
+                                agency_items.append(item)
+                                found_new_on_page = True
+
+                        if len(agency_items) < max_docs_per_agency:
+                            post_links = extract_post_links_from_html(
+                                html=resp.text,
+                                base_url=page_url,
+                                limit=max_docs_per_agency * 2,
+                            )
+                            new_posts = [
+                                (u, t) for (u, t) in post_links if u not in seen_post_urls
+                            ]
+                            for post_url, post_title in new_posts:
+                                seen_post_urls.add(post_url)
+                                found_new_on_page = True
+                                if len(agency_items) >= max_docs_per_agency:
+                                    break
+                                if delay_seconds > 0:
+                                    await asyncio.sleep(delay_seconds)
+                                try:
+                                    detail_resp = await client.get(post_url)
+                                    detail_resp.raise_for_status()
+                                    detail_items = extract_attachment_links_from_detail_html(
+                                        html=detail_resp.text,
+                                        base_url=post_url,
+                                        agency_id=agency["id"],
+                                        board_name=board_name,
+                                        post_title=post_title,
+                                        limit=max_docs_per_agency - len(agency_items),
+                                    )
+                                    for item in detail_items:
+                                        if item.file_url not in seen_file_urls:
+                                            seen_file_urls.add(item.file_url)
+                                            agency_items.append(item)
+                                except Exception as exc:
+                                    errors.append(f"{agency['id']} 상세({post_url}): {exc}")
+
+                        if not found_new_on_page:
+                            break
 
                     if len(agency_items) >= max_docs_per_agency:
                         break
@@ -522,7 +605,10 @@ class PortalCrawler:
         return discovered, blocked_urls, errors
 
     async def download_file_with_meta(
-        self, file_url: str, fallback_format: str = ""
+        self,
+        file_url: str,
+        fallback_format: str = "",
+        max_file_bytes: int = 25 * 1024 * 1024,
     ) -> tuple[bytes, str, Optional[str], Optional[str]]:
         safe_url = assert_public_url(file_url)
         async with httpx.AsyncClient(
@@ -533,7 +619,16 @@ class PortalCrawler:
             resp = await client.get(safe_url)
             resp.raise_for_status()
             assert_public_url(str(resp.url))
+            raw_len_hdr = resp.headers.get("content-length", "").strip()
+            if raw_len_hdr.isdigit() and int(raw_len_hdr) > max_file_bytes:
+                raise ValueError(
+                    f"파일 크기 한도({max_file_bytes // (1024 * 1024)}MB) 초과"
+                )
             content = resp.content
+            if len(content) > max_file_bytes:
+                raise ValueError(
+                    f"파일 크기 한도({max_file_bytes // (1024 * 1024)}MB) 초과"
+                )
             sha_short = hashlib.sha256(content).hexdigest()[:8]
 
             cd_header = resp.headers.get("content-disposition", "")

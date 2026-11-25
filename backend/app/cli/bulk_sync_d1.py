@@ -1,0 +1,384 @@
+import argparse
+import asyncio
+import datetime as dt
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import httpx
+
+from app.crawlers.portal_crawler import (
+    SUPPORTED_EXTENSIONS,
+    DiscoveredGuidelineFile,
+    PortalCrawler,
+    extract_year_and_effective_date,
+)
+from app.data.seed_catalog import AGENCIES, AGENCY_MAP
+from app.models import (
+    CrawlBatchSummary,
+    DocumentSection,
+    DocumentTable,
+    GuidelineDocument,
+)
+from app.parsers.document_extractor import ExtractedDocument, extract_document_bytes
+from app.services.pipeline import build_sections_from_text, classify_category
+
+KST_TZ = dt.timezone(dt.timedelta(hours=9))
+DEFAULT_WORKER_URL = "https://eduguide-kr.nomark0417.workers.dev"
+
+
+def _compute_next_daily_kst_0300(now_kst: dt.datetime) -> str:
+    target = now_kst if now_kst.hour < 3 else (now_kst + dt.timedelta(days=1))
+    return f"{target.strftime('%Y-%m-%d')} 03:00 KST"
+
+
+def build_guideline_document_from_bytes(
+    item: DiscoveredGuidelineFile,
+    raw_bytes: bytes,
+    sha_short: str,
+    detected_name: Optional[str],
+    detected_fmt: str,
+    existing_id: Optional[str] = None,
+) -> GuidelineDocument:
+    """Extract HWP/HWPX/PDF full text + tables and construct a D1-ready GuidelineDocument."""
+    resolved_fmt = detected_fmt.lower().lstrip(".")
+    if resolved_fmt not in {"hwpx", "hwp", "pdf"}:
+        raise ValueError(f"지원하지 않는 문서 포맷입니다: {detected_fmt}")
+
+    file_name = Path((detected_name or item.file_name).strip()).name
+    if not any(file_name.lower().endswith(ext) for ext in SUPPORTED_EXTENSIONS):
+        file_name = f"{file_name.rstrip('.')}.{resolved_fmt}"
+
+    try:
+        extracted = extract_document_bytes(raw_bytes, resolved_fmt)
+        text_extracted = bool(extracted.text.strip())
+        extract_err = ""
+    except Exception as exc:
+        extracted = ExtractedDocument(
+            text="",
+            tables=[],
+            page_count=1,
+            engine=f"{resolved_fmt}-metadata-fallback",
+        )
+        text_extracted = False
+        extract_err = str(exc).strip()[:80]
+
+    year, effective_date = extract_year_and_effective_date(
+        item.title or file_name,
+        extracted.text,
+    )
+    category = classify_category(f"{item.title} {file_name}", extracted.text)
+    agency_meta = AGENCY_MAP.get(item.agency_id, {})
+    agency_name = str(agency_meta.get("name") or item.agency_id)
+    agency_short = str(agency_meta.get("shortName") or item.agency_id)
+    doc_id = existing_id or f"{item.agency_id}-{year}-{sha_short}"
+
+    doc_tables: List[DocumentTable] = [
+        DocumentTable(
+            caption=tbl.caption,
+            headers=tbl.headers[:12],
+            rows=[row[:12] for row in tbl.rows[:20]],
+        )
+        for tbl in extracted.tables[:4]
+    ]
+
+    if text_extracted:
+        raw_sections = build_sections_from_text(
+            doc_id, item.title, extracted.text, doc_tables
+        )
+        sections = [
+            DocumentSection(
+                id=sec.id,
+                clauseNumber=sec.clause_number,
+                title=sec.title,
+                page=sec.page,
+                content=sec.content[:2500],
+                table=sec.table,
+            )
+            for sec in raw_sections[:10]
+        ]
+        summary_source = re.sub(r"\s+", " ", extracted.text).strip()
+        summary = summary_source[:280]
+    else:
+        reason_note = f" (추출 제한: {extract_err})" if extract_err else ""
+        fallback_msg = (
+            f"{agency_name} 공개 자료실({item.board_name})에서 수집한 {year}년 "
+            f"{category} 원문 파일({file_name})입니다.{reason_note}"
+        )
+        sections = [
+            DocumentSection(
+                id=f"{doc_id}-s1",
+                clauseNumber="공개 원문 안내",
+                title=item.title,
+                page=1,
+                content=fallback_msg,
+                table=doc_tables[0] if doc_tables else None,
+            )
+        ]
+        summary = fallback_msg[:280]
+
+    now_kst = dt.datetime.now(KST_TZ)
+    return GuidelineDocument(
+        id=doc_id,
+        title=item.title,
+        agencyId=item.agency_id,
+        category=category,
+        year=year,
+        effectiveDate=effective_date,
+        status="active",
+        fileFormat=resolved_fmt,
+        fileName=file_name,
+        fileSizeKB=max(1, round(len(raw_bytes) / 1024)),
+        pageCount=max(1, extracted.page_count),
+        textExtracted=text_extracted,
+        pdfConverted=(resolved_fmt == "pdf"),
+        extractionEngine=extracted.engine,
+        gcsPath=f"d1://eduguide-db/python-bulk/{doc_id}",
+        pdfGcsPath=item.file_url if resolved_fmt == "pdf" else None,
+        sha256Short=sha_short,
+        collectedAt=now_kst.strftime("%Y-%m-%d %H:%M KST"),
+        sourceChannel=item.source_channel,
+        sourceUrl=item.file_url,
+        sourceBoardName=item.board_name,
+        summary=summary,
+        tags=[agency_short, category, resolved_fmt.upper(), "Python본문수집"],
+        sections=sections,
+    )
+
+
+async def run_bulk_sync(
+    worker_url: str,
+    agencies_arg: str,
+    max_pages: int,
+    max_docs_per_agency: int,
+    max_file_mb: int,
+    batch_size: int,
+    delay: float,
+    dry_run: bool,
+) -> int:
+    base_url = worker_url.rstrip("/")
+    admin_token = os.environ.get("CRAWL_ADMIN_TOKEN", "").strip()
+    if not dry_run and not admin_token:
+        print(
+            "[오류] CRAWL_ADMIN_TOKEN 환경변수가 필요합니다. scripts\\run-python-bulk-crawl.ps1를 사용하세요.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if agencies_arg.strip().lower() in ("", "all"):
+        target_agency_ids = [str(a["id"]) for a in AGENCIES]
+    else:
+        valid_ids = {str(a["id"]) for a in AGENCIES}
+        target_agency_ids = [
+            x.strip() for x in agencies_arg.split(",") if x.strip() in valid_ids
+        ]
+        if not target_agency_ids:
+            print(f"[오류] 유효한 기관 ID가 없습니다: {agencies_arg}", file=sys.stderr)
+            return 1
+
+    print(
+        f"=== Python 대량 본문 수집 및 D1 동기화 시작 "
+        f"(대상 {len(target_agency_ids)}개 기관, 게시판당 최대 {max_pages}p, 기관당 {max_docs_per_agency}건, dryRun={dry_run}) ==="
+    )
+
+    existing_by_url: Dict[str, Dict[str, str]] = {}
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        try:
+            r = await client.get(f"{base_url}/api/guidelines?activeOnly=false")
+            if r.status_code == 200:
+                for doc in r.json():
+                    s_url = str(doc.get("sourceUrl") or "")
+                    if s_url:
+                        existing_by_url[s_url] = {
+                            "id": str(doc.get("id") or ""),
+                            "engine": str(doc.get("extractionEngine") or ""),
+                        }
+            print(f"[사전 조회] 원격 D1 기존 문서 {len(existing_by_url)}건 확인")
+        except Exception as exc:
+            print(f"[경고] 원격 기존 문서 목록 조회 실패(계속 진행): {exc}")
+
+    crawler = PortalCrawler(timeout_seconds=15.0)
+    discovered, blocked_urls, crawl_errors = await crawler.discover_agency_files(
+        agency_ids=target_agency_ids,
+        max_docs_per_agency=max_docs_per_agency,
+        max_pages_per_board=max_pages,
+        delay_seconds=delay,
+    )
+
+    per_agency_disc: Dict[str, int] = {}
+    for item in discovered:
+        per_agency_disc[item.agency_id] = per_agency_disc.get(item.agency_id, 0) + 1
+
+    print(
+        f"[탐색 완료] 총 {len(discovered)}건 첨부파일 발견 "
+        f"(차단 {len(blocked_urls)}건, 게시판 오류 {len(crawl_errors)}건)"
+    )
+    for aid in target_agency_ids:
+        print(f"  - {aid}: 발견 {per_agency_disc.get(aid, 0)}건")
+
+    if dry_run:
+        return 0
+
+    max_file_bytes = max(1, max_file_mb) * 1024 * 1024
+    prepared_docs: List[GuidelineDocument] = []
+    skipped_fulltext = 0
+    skipped_unsupported = 0
+    upgraded_candidates = 0
+    download_errors = 0
+    extracted_count = 0
+
+    for idx, item in enumerate(discovered, start=1):
+        existing_meta = existing_by_url.get(item.file_url)
+        existing_id: Optional[str] = None
+        if existing_meta:
+            if existing_meta["engine"] != "cf-workers-metadata-crawler":
+                skipped_fulltext += 1
+                continue
+            existing_id = existing_meta["id"]
+            upgraded_candidates += 1
+
+        try:
+            raw_bytes, sha_short, detected_name, detected_fmt = (
+                await crawler.download_file_with_meta(
+                    item.file_url,
+                    fallback_format=item.file_format,
+                    max_file_bytes=max_file_bytes,
+                )
+            )
+        except Exception as exc:
+            download_errors += 1
+            print(f"  [다운로드 실패 {idx}/{len(discovered)}] {item.agency_id} {item.title[:30]} -> {exc}")
+            continue
+
+        if not detected_fmt or detected_fmt.lower().lstrip(".") not in {"hwpx", "hwp", "pdf"}:
+            skipped_unsupported += 1
+            continue
+
+        doc = build_guideline_document_from_bytes(
+            item=item,
+            raw_bytes=raw_bytes,
+            sha_short=sha_short,
+            detected_name=detected_name,
+            detected_fmt=detected_fmt,
+            existing_id=existing_id,
+        )
+        if doc.text_extracted:
+            extracted_count += 1
+        prepared_docs.append(doc)
+        mode_tag = "보강" if existing_id else "신규"
+        print(
+            f"  [추출 {idx}/{len(discovered)}] [{mode_tag}] {doc.agency_id} · {doc.file_name[:35]} "
+            f"({doc.file_format.upper()}, {doc.page_count}p, engine={doc.extraction_engine}, sections={len(doc.sections)})"
+        )
+
+    if not prepared_docs:
+        print(
+            f"[완료] 업로드할 신규/보강 문서가 없습니다. "
+            f"(기존 본문보유 건너뜀 {skipped_fulltext}건, 포맷미지원 {skipped_unsupported}건, 다운로드 오류 {download_errors}건)"
+        )
+        return 0
+
+    total_upserted = 0
+    total_superseded = 0
+    total_rejected = 0
+    last_total_docs = 0
+    chunk_size = max(1, min(50, batch_size))
+    total_chunks = (len(prepared_docs) + chunk_size - 1) // chunk_size
+
+    now_kst = dt.datetime.now(KST_TZ)
+    final_summary = CrawlBatchSummary(
+        batchId=f"pybulk-{now_kst.strftime('%Y-%m-%d-%H%M%S')}",
+        scheduledCron="매일 03:00 (KST) · 6개 기관 순환 + Python 본문 대량 수집",
+        lastRunAt=now_kst.strftime("%Y-%m-%d %H:%M KST"),
+        nextRunAt=_compute_next_daily_kst_0300(now_kst),
+        agenciesCovered=len({d.agency_id for d in prepared_docs}),
+        totalAgencies=len(AGENCIES),
+        publicOnlyVerified=(len(blocked_urls) == 0),
+        gcsBucket="d1://eduguide-db (Python Full-Text Sync)",
+        firestoreCollection="D1:guidelines",
+    )
+
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        for chunk_idx in range(total_chunks):
+            start = chunk_idx * chunk_size
+            chunk = prepared_docs[start : start + chunk_size]
+            payload = {
+                "documents": [
+                    doc.model_dump(by_alias=True, exclude_none=True) for doc in chunk
+                ]
+            }
+            if chunk_idx == total_chunks - 1:
+                payload["batchSummary"] = final_summary.model_dump(
+                    by_alias=True, exclude_none=True
+                )
+
+            resp = await client.post(
+                f"{base_url}/api/admin/guidelines/bulk-upsert",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Crawl-Token": admin_token,
+                },
+                json=payload,
+            )
+            if resp.status_code != 200:
+                print(
+                    f"[오류] D1 일괄 적재 실패 (배치 {chunk_idx + 1}/{total_chunks}, HTTP {resp.status_code}): {resp.text[:300]}",
+                    file=sys.stderr,
+                )
+                return 1
+            res_json = resp.json()
+            total_upserted += int(res_json.get("upserted", 0))
+            total_superseded += int(res_json.get("supersededCount", 0))
+            total_rejected += len(res_json.get("rejected") or [])
+            last_total_docs = int(res_json.get("totalDocs", last_total_docs))
+            print(
+                f"[D1 적재 배치 {chunk_idx + 1}/{total_chunks}] "
+                f"적재 {res_json.get('upserted', 0)}건, 자동폐지 {res_json.get('supersededCount', 0)}건"
+            )
+
+    print(
+        f"\n=== Python 본문 대량 수집 완료 ===\n"
+        f"  - 탐색 첨부파일: {len(discovered)}건 (신규/보강 대상 {len(prepared_docs)}건, 기존보강 {upgraded_candidates}건)\n"
+        f"  - 본문 텍스트 추출 성공: {extracted_count}/{len(prepared_docs)}건\n"
+        f"  - D1 반영 결과: 적재 {total_upserted}건, 자동폐지 {total_superseded}건, 거부 {total_rejected}건\n"
+        f"  - 건너뜀/오류: 기존 본문중복 {skipped_fulltext}건, 포맷미지원 {skipped_unsupported}건, 다운로드오류 {download_errors}건, 게시판오류 {len(crawl_errors)}건\n"
+        f"  - 현재 원격 D1 전체 문서 수: {last_total_docs}건"
+    )
+    return 0
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="전국 교육청 공개 지침·매뉴얼 다중 페이지 본문 수집 및 Cloudflare D1 동기화"
+    )
+    parser.add_argument("--worker-url", default=DEFAULT_WORKER_URL)
+    parser.add_argument("--agencies", default="all")
+    parser.add_argument("--max-pages", type=int, default=3)
+    parser.add_argument("--max-docs-per-agency", type=int, default=12)
+    parser.add_argument("--max-file-mb", type=int, default=25)
+    parser.add_argument("--batch-size", type=int, default=10)
+    parser.add_argument("--delay", type=float, default=0.2)
+    parser.add_argument("--dry-run", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv)
+    return asyncio.run(
+        run_bulk_sync(
+            worker_url=args.worker_url,
+            agencies_arg=args.agencies,
+            max_pages=args.max_pages,
+            max_docs_per_agency=args.max_docs_per_agency,
+            max_file_mb=args.max_file_mb,
+            batch_size=args.batch_size,
+            delay=args.delay,
+            dry_run=args.dry_run,
+        )
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

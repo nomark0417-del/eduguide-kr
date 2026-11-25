@@ -239,6 +239,19 @@ describe('Worker security and CMS parsing', () => {
         'attachment;filename=2026%ED%95%99%EB%85%84%EB%8F%84+%EC%82%AC%EC%95%88%EC%B2%98%EB%A6%AC.pdf;'
       )
     ).toBe('2026학년도 사안처리.pdf');
+
+    const navPollutedNttHtml = `
+      <nav><a href="/main/cm/cntnts/cntntsView.do?mi=1001">이용안내</a><a href="/subView.do?mi=1002">교육감실</a></nav>
+      <ul><li><a href="javascript:" data-id="998877">2026 학교회계 예산편성 지침</a></li></ul>
+    `;
+    const cleanNttPosts = extractPostLinksFromHtml(
+      navPollutedNttHtml,
+      'https://www.pen.go.kr/main/na/ntt/selectNttList.do?mi=30161&bbsId=2304',
+      5
+    );
+    expect(cleanNttPosts).toHaveLength(1);
+    expect(cleanNttPosts[0].url).toContain('selectNttInfo.do');
+    expect(cleanNttPosts[0].url).toContain('nttSn=998877');
   });
 
   it('signs and verifies download HMAC tokens and resists tampering or expiration', async () => {
@@ -421,5 +434,107 @@ describe('Worker HTTP routes with memory D1', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it('enforces X-Crawl-Token and public-URL policy on /api/admin/guidelines/bulk-upsert', async () => {
+    const env = makeTestEnv();
+
+    const denied = await worker.fetch(
+      new Request('https://worker.test/api/admin/guidelines/bulk-upsert', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ documents: [] }),
+      }),
+      env,
+      dummyCtx
+    );
+    expect(denied.status).toBe(403);
+
+    const payload = {
+      documents: [
+        {
+          id: 'bulk-moe-2026-abcd1234',
+          title: '2026 학교폭력 사안처리 가이드북',
+          agencyId: 'moe',
+          category: '학사·교육과정',
+          year: 2026,
+          effectiveDate: '2026-03-01',
+          status: 'active',
+          fileFormat: 'pdf',
+          fileName: 'guide.pdf',
+          fileSizeKB: 1024,
+          pageCount: 12,
+          textExtracted: true,
+          pdfConverted: true,
+          extractionEngine: 'pypdf',
+          gcsPath: 'd1://eduguide-db/python-bulk/bulk-moe-2026-abcd1234',
+          pdfGcsPath: 'https://www.moe.go.kr/upload/guide.pdf',
+          sha256Short: 'abcd1234',
+          collectedAt: '2026-11-25 21:55 KST',
+          sourceChannel: 'agency_portal',
+          sourceUrl: 'https://www.moe.go.kr/upload/guide.pdf',
+          sourceBoardName: '교육부 공개 자료실',
+          summary: '실제 PDF 본문에서 추출한 요약입니다.',
+          tags: ['교육부', 'PDF'],
+          sections: [
+            {
+              id: 'bulk-moe-2026-abcd1234-s1',
+              clauseNumber: '제1장',
+              title: '사안 접수',
+              page: 1,
+              content: '학교장 보고 및 전담조사관 배정 절차 안내',
+            },
+          ],
+        },
+        {
+          id: 'blocked-internal-doc',
+          title: '내부망 문서 테스트',
+          agencyId: 'seoul',
+          category: '학교회계·예산',
+          year: 2026,
+          effectiveDate: '2026-03-01',
+          status: 'active',
+          fileFormat: 'pdf',
+          fileName: 'internal.pdf',
+          fileSizeKB: 100,
+          pageCount: 1,
+          textExtracted: true,
+          pdfConverted: true,
+          extractionEngine: 'pypdf',
+          gcsPath: 'd1://eduguide-db/python-bulk/blocked',
+          sha256Short: 'deadbeef',
+          collectedAt: '2026-11-25 21:55 KST',
+          sourceChannel: 'agency_portal',
+          sourceUrl: 'https://edufine.sen.go.kr/internal.pdf',
+          sourceBoardName: '내부망',
+          summary: '차단되어야 합니다.',
+          tags: [],
+          sections: [],
+        },
+      ],
+    };
+
+    const okResp = await worker.fetch(
+      new Request('https://worker.test/api/admin/guidelines/bulk-upsert', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Crawl-Token': 'crawl-secret-ok',
+        },
+        body: JSON.stringify(payload),
+      }),
+      env,
+      dummyCtx
+    );
+    expect(okResp.status).toBe(200);
+    const json = (await okResp.json()) as {
+      upserted: number;
+      rejected: Array<{ id?: string; reason: string }>;
+      totalDocs: number;
+    };
+    expect(json.upserted).toBe(1);
+    expect(json.rejected).toHaveLength(1);
+    expect(json.rejected[0].id).toBe('blocked-internal-doc');
+    expect(json.totalDocs).toBeGreaterThanOrEqual(19);
   });
 });

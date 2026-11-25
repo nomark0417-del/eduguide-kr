@@ -1,9 +1,11 @@
 import { AGENCIES } from '../../web/src/data/agencies';
 import { MOCK_LAW_BUNDLES } from '../../web/src/data/mockLaws';
 import type {
+  CrawlBatchSummary,
   CrawlRunRequest,
   FileFormat,
   GuidelineCategory,
+  GuidelineDocument,
   SortOption,
   SourceChannel,
 } from '../../web/src/types/guideline';
@@ -11,9 +13,12 @@ import { buildSignedTxtContent, filterAndRankGuidelines } from '../../web/src/ut
 import { runCrawlPipeline } from './crawler';
 import { AGENCIES_WITH_BOARDS } from './data/agencyBoards';
 import {
+  applyLifecycleSuperseding,
   getBatchSummary,
   getGuidelineById,
   loadAllGuidelines,
+  saveBatchSummary,
+  upsertGuideline,
 } from './repository';
 import {
   assertPublicUrl,
@@ -319,6 +324,131 @@ async function handleApiRequest(
     const payload = (await request.json().catch(() => ({}))) as CrawlRunRequest;
     const result = await runCrawlPipeline(env.DB, env, payload);
     return jsonResponse(result);
+  }
+
+  if (path === '/api/admin/guidelines/bulk-upsert' && method === 'POST') {
+    const tokenOk = await timingSafeVerify(
+      request.headers.get('X-Crawl-Token'),
+      env.CRAWL_ADMIN_TOKEN
+    );
+    if (!tokenOk) {
+      return jsonResponse({ detail: '유효하지 않은 수집 실행 토큰입니다.' }, 403);
+    }
+
+    const body = (await request.json().catch(() => null)) as {
+      documents?: unknown;
+      batchSummary?: CrawlBatchSummary;
+    } | null;
+
+    if (!body || !Array.isArray(body.documents)) {
+      return jsonResponse({ detail: 'documents 배열 필드가 필요합니다.' }, 400);
+    }
+    if (body.documents.length > 50) {
+      return jsonResponse(
+        { detail: '요청당 최대 50건까지만 일괄 적재할 수 있습니다.' },
+        400
+      );
+    }
+
+    const existingDocs = await loadAllGuidelines(env.DB);
+    const existingBySourceUrl = new Map<string, GuidelineDocument>();
+    for (const existing of existingDocs) {
+      if (existing.sourceUrl) {
+        existingBySourceUrl.set(existing.sourceUrl, existing);
+      }
+    }
+
+    let upserted = 0;
+    let supersededCount = 0;
+    const rejected: Array<{ id?: string; reason: string }> = [];
+
+    for (const rawItem of body.documents) {
+      const candidate = (rawItem ?? {}) as Partial<GuidelineDocument>;
+      const reqId = typeof candidate.id === 'string' ? candidate.id.trim() : '';
+      const title = typeof candidate.title === 'string' ? candidate.title.trim() : '';
+      const agencyId =
+        typeof candidate.agencyId === 'string' ? candidate.agencyId.trim() : '';
+      const sourceUrl =
+        typeof candidate.sourceUrl === 'string' ? candidate.sourceUrl.trim() : '';
+      const fileName =
+        typeof candidate.fileName === 'string' ? candidate.fileName.trim() : '';
+      const fileFormat = candidate.fileFormat;
+      const sha256Short =
+        typeof candidate.sha256Short === 'string' ? candidate.sha256Short.trim() : '';
+
+      if (
+        !reqId ||
+        !title ||
+        !agencyId ||
+        !sourceUrl ||
+        !fileName ||
+        !sha256Short ||
+        (fileFormat !== 'hwpx' && fileFormat !== 'hwp' && fileFormat !== 'pdf')
+      ) {
+        rejected.push({
+          id: reqId || undefined,
+          reason: '필수 메타데이터 누락 또는 지원하지 않는 파일 형식',
+        });
+        continue;
+      }
+
+      let safeSourceUrl: string;
+      let safePdfUrl: string | null = candidate.pdfGcsPath ?? null;
+      try {
+        safeSourceUrl = assertPublicUrl(sourceUrl);
+        if (typeof safePdfUrl === 'string' && safePdfUrl.trim().startsWith('http')) {
+          safePdfUrl = assertPublicUrl(safePdfUrl);
+        }
+      } catch (err) {
+        rejected.push({
+          id: reqId,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+        continue;
+      }
+
+      const matchedExisting = existingBySourceUrl.get(safeSourceUrl);
+      const targetId = matchedExisting?.id || reqId;
+      const sanitizedSections = Array.isArray(candidate.sections)
+        ? candidate.sections.slice(0, 12).map((sec, idx) => ({
+            id:
+              typeof sec.id === 'string' && sec.id.trim()
+                ? sec.id.trim()
+                : `${targetId}-s${idx + 1}`,
+            clauseNumber: String(sec.clauseNumber ?? `조항 ${idx + 1}`),
+            title: String(sec.title ?? title),
+            page: Number.isFinite(Number(sec.page)) ? Math.max(1, Number(sec.page)) : 1,
+            content: String(sec.content ?? '').slice(0, 3000),
+            ...(sec.table ? { table: sec.table } : {}),
+          }))
+        : [];
+
+      const sanitizedDoc: GuidelineDocument = {
+        ...(candidate as GuidelineDocument),
+        id: targetId,
+        title,
+        agencyId,
+        sourceUrl: safeSourceUrl,
+        fileName,
+        fileFormat,
+        sha256Short,
+        pdfGcsPath: safePdfUrl,
+        sections: sanitizedSections,
+      };
+
+      await upsertGuideline(env.DB, sanitizedDoc);
+      const superseded = await applyLifecycleSuperseding(env.DB, sanitizedDoc);
+      existingBySourceUrl.set(safeSourceUrl, sanitizedDoc);
+      upserted += 1;
+      supersededCount += superseded.length;
+    }
+
+    if (body.batchSummary) {
+      await saveBatchSummary(env.DB, body.batchSummary);
+    }
+
+    const totalDocs = (await loadAllGuidelines(env.DB)).length;
+    return jsonResponse({ upserted, supersededCount, rejected, totalDocs });
   }
 
   if (path === '/api/telegram/simulate' && method === 'POST') {

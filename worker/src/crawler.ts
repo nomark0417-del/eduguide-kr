@@ -39,11 +39,12 @@ const POST_DETAIL_PATTERNS = [
   'bbsview',
   'boardview',
   'view.do',
-  'subview.do',
   'bd_selectbbs.do',
   'view.jbe',
   'view.jje',
   'viewrenew.do',
+  'board.php?mode=view',
+  'mode=view',
   'nttsn=',
   'boardseq=',
   'nttid=',
@@ -299,20 +300,29 @@ export function extractPostLinksFromHtml(
   baseUrl: string,
   limit = 10
 ): Array<{ url: string; title: string }> {
-  const posts: Array<{ url: string; title: string }> = [];
-  const seen = new Set<string>();
+  const nativePosts: Array<{ url: string; title: string }> = [];
+  const fallbackPosts: Array<{ url: string; title: string }> = [];
+  const seenNative = new Set<string>();
+  const seenFallback = new Set<string>();
   const parsedBase = new URL(baseUrl);
+  const baseLower = baseUrl.toLowerCase();
+  const isNttList = baseLower.includes('selectnttlist.do');
+  const isBoardCntsList = baseLower.includes('boardcnts/list');
+  const isBdList = baseLower.includes('bd_selectbbslist.do');
+  const preferNativeOnly = isNttList || isBoardCntsList || isBdList;
 
   for (const anchor of parseAnchors(html)) {
     const href = (anchor.attrs.href ?? '').trim();
     const onclick = (anchor.attrs.onclick ?? '').trim();
     const title = anchor.text;
     let candidateUrl: string | null = null;
+    let isNative = false;
 
     const goViewMatch = `${onclick} ${href}`.match(
       /goView\(\s*['"]?(\d+)['"]?\s*,\s*['"]?(\d+)['"]?/
     );
     if (goViewMatch) {
+      isNative = true;
       const boardId = goViewMatch[1];
       const boardSeq = goViewMatch[2];
       const basePath = parsedBase.pathname || '/boardCnts/list.do';
@@ -334,13 +344,11 @@ export function extractPostLinksFromHtml(
       if (mVal) params.set('m', mVal);
       params.set('opType', 'N');
       candidateUrl = new URL(`${detailPath}?${params.toString()}`, baseUrl).toString();
-    } else if (
-      baseUrl.toLowerCase().includes('selectnttlist.do') &&
-      anchor.attrs['data-id']
-    ) {
+    } else if (isNttList && anchor.attrs['data-id']) {
       if (!title) continue;
       const nttSn = anchor.attrs['data-id'].trim();
       if (nttSn) {
+        isNative = true;
         const infoBase = baseUrl.replace(/selectnttlist\.do/i, 'selectNttInfo.do');
         const sep = infoBase.includes('?') ? '&' : '?';
         candidateUrl = `${infoBase}${sep}nttSn=${encodeURIComponent(nttSn)}`;
@@ -350,15 +358,20 @@ export function extractPostLinksFromHtml(
         const absUrl = new URL(href, baseUrl).toString();
         const lower = absUrl.toLowerCase();
         if (!inferFileFormat(absUrl)) {
-          const hasDataAttr =
-            'data-ntt' in anchor.attrs ||
-            'data-ntt-id' in anchor.attrs ||
-            'data-seq' in anchor.attrs;
-          if (
-            hasDataAttr ||
-            POST_DETAIL_PATTERNS.some((pat) => lower.includes(pat))
-          ) {
+          if (isBdList && lower.includes('bd_selectbbs.do')) {
+            isNative = true;
             candidateUrl = absUrl;
+          } else {
+            const hasDataAttr =
+              'data-ntt' in anchor.attrs ||
+              'data-ntt-id' in anchor.attrs ||
+              'data-seq' in anchor.attrs;
+            if (
+              hasDataAttr ||
+              POST_DETAIL_PATTERNS.some((pat) => lower.includes(pat))
+            ) {
+              candidateUrl = absUrl;
+            }
           }
         }
       } catch {
@@ -375,13 +388,37 @@ export function extractPostLinksFromHtml(
       continue;
     }
 
-    if (seen.has(safeUrl)) continue;
-    seen.add(safeUrl);
-    posts.push({ url: safeUrl, title });
-    if (posts.length >= limit) break;
+    if (isNative) {
+      if (seenNative.has(safeUrl)) continue;
+      seenNative.add(safeUrl);
+      nativePosts.push({ url: safeUrl, title });
+      if (preferNativeOnly && nativePosts.length >= limit) break;
+    } else {
+      if (seenFallback.has(safeUrl)) continue;
+      seenFallback.add(safeUrl);
+      fallbackPosts.push({ url: safeUrl, title });
+      if (!preferNativeOnly && nativePosts.length + fallbackPosts.length >= limit) {
+        break;
+      }
+    }
   }
 
-  return posts;
+  if (preferNativeOnly) {
+    return nativePosts.length > 0
+      ? nativePosts.slice(0, limit)
+      : fallbackPosts.slice(0, limit);
+  }
+
+  const combined: Array<{ url: string; title: string }> = [...nativePosts];
+  const combinedSeen = new Set(seenNative);
+  for (const post of fallbackPosts) {
+    if (combined.length >= limit) break;
+    if (!combinedSeen.has(post.url)) {
+      combinedSeen.add(post.url);
+      combined.push(post);
+    }
+  }
+  return combined.slice(0, limit);
 }
 
 export function extractAttachmentLinksFromDetailHtml(
