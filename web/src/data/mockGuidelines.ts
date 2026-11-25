@@ -5,15 +5,15 @@ import type {
 } from '../types/guideline';
 
 export const CRAWL_BATCH_SUMMARY: CrawlBatchSummary = {
-  batchId: 'batch-2026-11-23-weekly',
-  scheduledCron: '매주 월요일 03:00 (KST) · Cloud Scheduler',
+  batchId: 'batch-2026-11-23-daily',
+  scheduledCron: '매일 03:00 (KST) · 6개 기관 순환 (3일 전체 갱신)',
   lastRunAt: '2026-11-23 03:14 KST',
-  nextRunAt: '2026-11-30 03:00 KST',
+  nextRunAt: '2026-11-26 03:00 KST',
   agenciesCovered: 18,
   totalAgencies: 18,
   publicOnlyVerified: true,
-  gcsBucket: 'gs://eduguide-public-archive-kr',
-  firestoreCollection: 'guidelines_v1',
+  gcsBucket: 'd1://eduguide-db (Workers Streaming Proxy)',
+  firestoreCollection: 'D1:guidelines',
 };
 
 export const SUGGESTED_QUERIES: string[] = [

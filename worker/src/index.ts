@@ -402,7 +402,7 @@ export default {
       1,
       Math.ceil(AGENCIES_WITH_BOARDS.length / batchSize)
     );
-    const sliceIdx = Math.floor(Date.now() / (7 * 86400_000)) % totalSlices;
+    const sliceIdx = Math.floor(Date.now() / 86400_000) % totalSlices;
     const agencyIds = AGENCIES_WITH_BOARDS.slice(
       sliceIdx * batchSize,
       (sliceIdx + 1) * batchSize

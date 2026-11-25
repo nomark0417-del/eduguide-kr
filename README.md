@@ -88,6 +88,7 @@ npm --prefix web run build
 
 - **GitHub 저장소:** `https://github.com/nomark0417-del/eduguide-kr` (비공개 저장소)
 - **프로덕션 URL:** `https://eduguide-kr.nomark0417.workers.dev`
+- **자동 정기 수집:** [wrangler.jsonc](file:///c:/Users/nomar/OneDrive/Desktop/practice/mannual/wrangler.jsonc)의 Cloudflare Cron Trigger(`0 18 * * *`, 매일 KST 03:00)로 하루 6개 기관씩 순환 수집해 3일마다 전국 18개 기관을 자동 갱신하며, 웹앱 `일괄수집 파일함` 탭의 **지금 수집 실행** 패널에서 `CRAWL_ADMIN_TOKEN` 인증 후 즉시 수동 수집도 가능합니다.
 - **워크플로:** `.github/workflows/deploy.yml`
   - `main` 브랜치 `push` / `pull_request` / 수동(`workflow_dispatch`) 실행 시 `verify` 잡이 Worker/Web 타입체크·테스트·프로덕션 빌드 및 Wrangler 드라이런 번들 검증을 수행합니다.
   - `main` 브랜치 `push` 및 수동 실행 시 `deploy` 잡이 `CLOUDFLARE_API_TOKEN`·`CLOUDFLARE_ACCOUNT_ID` 시크릿으로 원격 D1 마이그레이션(`eduguide-db --remote`), Worker 배포, `/health` 라이브 점검까지 자동 실행합니다.

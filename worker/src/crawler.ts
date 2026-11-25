@@ -765,6 +765,17 @@ function formatKstTimestamp(date: Date): string {
   return parts;
 }
 
+function computeNextDailyKst0300(now: Date): string {
+  const kstNow = formatKstTimestamp(now);
+  const kstHour = Number(kstNow.slice(11, 13));
+  const targetRef =
+    Number.isFinite(kstHour) && kstHour < 3
+      ? now
+      : new Date(now.getTime() + 24 * 60 * 60 * 1000);
+  const datePart = formatKstTimestamp(targetRef).slice(0, 10);
+  return `${datePart} 03:00 KST`;
+}
+
 export async function runCrawlPipeline(
   db: D1Database,
   env: Env,
@@ -803,12 +814,11 @@ export async function runCrawlPipeline(
     }
 
     const finished = new Date();
-    const nextDate = new Date(finished.getTime() + 7 * 24 * 60 * 60 * 1000);
     await saveBatchSummary(db, {
       batchId,
-      scheduledCron: '매주 월요일 03:00 (KST) · Cloudflare Cron Trigger',
+      scheduledCron: '매일 03:00 (KST) · 6개 기관 순환 (3일 전체 갱신)',
       lastRunAt: `${formatKstTimestamp(finished).slice(0, 16)} KST`,
-      nextRunAt: `${formatKstTimestamp(nextDate).slice(0, 10)} 03:00 KST`,
+      nextRunAt: computeNextDailyKst0300(finished),
       agenciesCovered: targetAgencies.length,
       totalAgencies: AGENCIES_WITH_BOARDS.length,
       publicOnlyVerified: blockedUrls.length === 0,
@@ -1137,15 +1147,14 @@ export async function runCrawlPipeline(
   }
 
   const finished = new Date();
-  const nextDate = new Date(finished.getTime() + 7 * 24 * 60 * 60 * 1000);
   const allAfter = await loadAllGuidelines(db);
   const coveredAgencies = new Set(allAfter.map((d) => d.agencyId)).size;
 
   await saveBatchSummary(db, {
     batchId,
-    scheduledCron: '매주 월요일 03:00 (KST) · Cloudflare Cron Trigger',
+    scheduledCron: '매일 03:00 (KST) · 6개 기관 순환 (3일 전체 갱신)',
     lastRunAt: `${formatKstTimestamp(finished).slice(0, 16)} KST`,
-    nextRunAt: `${formatKstTimestamp(nextDate).slice(0, 10)} 03:00 KST`,
+    nextRunAt: computeNextDailyKst0300(finished),
     agenciesCovered: Math.max(coveredAgencies, targetAgencies.length),
     totalAgencies: AGENCIES_WITH_BOARDS.length,
     publicOnlyVerified: blockedUrls.length === 0,

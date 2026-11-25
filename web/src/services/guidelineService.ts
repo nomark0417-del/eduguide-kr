@@ -38,7 +38,7 @@ export interface GuidelineService {
   askRag(query: string, includeDeprecated?: boolean): Promise<RagAnswer | null>;
   requestSignedDownloadUrl(docId: string): Promise<SignedUrlResponse>;
   getPdfPreviewUrl(docId: string): string | null;
-  triggerCrawl(request?: CrawlRunRequest): Promise<CrawlRunResponse | null>;
+  triggerCrawl(request?: CrawlRunRequest, adminToken?: string): Promise<CrawlRunResponse | null>;
   askTelegramBot(query: string): Promise<TelegramBotReply>;
 }
 
@@ -150,7 +150,10 @@ export class MockGuidelineService implements GuidelineService {
     return null;
   }
 
-  async triggerCrawl(_request?: CrawlRunRequest): Promise<CrawlRunResponse | null> {
+  async triggerCrawl(
+    _request?: CrawlRunRequest,
+    _adminToken?: string
+  ): Promise<CrawlRunResponse | null> {
     return null;
   }
 
@@ -370,12 +373,21 @@ export class ApiGuidelineService implements GuidelineService {
     return `${this.baseUrl}/api/guidelines/${encodeURIComponent(docId)}/pdf`;
   }
 
-  async triggerCrawl(request: CrawlRunRequest = {}): Promise<CrawlRunResponse> {
+  async triggerCrawl(
+    request: CrawlRunRequest = {},
+    adminToken?: string
+  ): Promise<CrawlRunResponse> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    const cleanToken = adminToken?.trim();
+    if (cleanToken) {
+      headers['X-Crawl-Token'] = cleanToken;
+    }
+
     const resp = await fetch(`${this.baseUrl}/api/crawl/run`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
+      headers,
       body: JSON.stringify(request),
     });
     if (!resp.ok) {

@@ -31,7 +31,7 @@
     }
   ],
   "triggers": {
-    "crons": ["0 18 * * SUN"]
+    "crons": ["0 18 * * *"]
   },
   "vars": {
     "WEBAPP_PUBLIC_URL": "https://eduguide-kr.nomark0417.workers.dev",

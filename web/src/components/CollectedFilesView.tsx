@@ -10,13 +10,14 @@ import {
   Eye,
   FileArchive,
   FileSpreadsheet,
+  KeyRound,
   Lock,
   Play,
   RefreshCw,
   Search,
   ShieldCheck,
 } from 'lucide-react';
-import { getAgencyById, SOURCE_CHANNEL_LABELS } from '../data/agencies';
+import { AGENCIES, getAgencyById, SOURCE_CHANNEL_LABELS } from '../data/agencies';
 import type {
   CrawlBatchSummary,
   CrawlRunRequest,
@@ -31,13 +32,29 @@ import {
 } from '../utils/search';
 import type { ConnectionMode } from './Header';
 
+const CRAWL_TOKEN_SESSION_KEY = 'eduguide.crawlToken.session';
+
+function loadSessionCrawlToken(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return window.sessionStorage.getItem(CRAWL_TOKEN_SESSION_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
 interface CollectedFilesViewProps {
   allDocs: GuidelineDocument[];
   batchSummary: CrawlBatchSummary;
   bookmarkedIds: string[];
   connectionMode?: ConnectionMode;
   isCrawling?: boolean;
-  onTriggerCrawl?: (request: CrawlRunRequest) => void;
+  crawlProgress?: string | null;
+  lastCrawlSummary?: string | null;
+  onTriggerCrawl?: (
+    request: CrawlRunRequest,
+    options?: { adminToken?: string; runAllBatched?: boolean }
+  ) => void;
   onToggleBookmark: (docId: string) => void;
   onOpenPreview: (docId: string) => void;
   onDownloadSigned: (doc: GuidelineDocument) => void;
@@ -49,6 +66,8 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
   bookmarkedIds,
   connectionMode = 'mock',
   isCrawling = false,
+  crawlProgress = null,
+  lastCrawlSummary = null,
   onTriggerCrawl,
   onToggleBookmark,
   onOpenPreview,
@@ -59,6 +78,67 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
   const [sourceFilter, setSourceFilter] = useState<SourceChannel | 'all'>('all');
   const [onlyBookmarked, setOnlyBookmarked] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [adminToken, setAdminToken] = useState<string>(() => loadSessionCrawlToken());
+  const [crawlScope, setCrawlScope] = useState<string>('all_batched');
+  const [tokenNotice, setTokenNotice] = useState<string | null>(null);
+
+  const handleTokenChange = (value: string) => {
+    setAdminToken(value);
+    if (tokenNotice && value.trim()) setTokenNotice(null);
+    if (typeof window === 'undefined') return;
+    try {
+      if (value.trim()) {
+        window.sessionStorage.setItem(CRAWL_TOKEN_SESSION_KEY, value.trim());
+      } else {
+        window.sessionStorage.removeItem(CRAWL_TOKEN_SESSION_KEY);
+      }
+    } catch {
+      // Ignore restricted sessionStorage environments
+    }
+  };
+
+  const triggerWithTokenCheck = (
+    request: CrawlRunRequest,
+    runAllBatched = false
+  ) => {
+    if (!onTriggerCrawl) return;
+    const trimmed = adminToken.trim();
+    if (!trimmed) {
+      setTokenNotice('수집 실행을 위해 관리자 토큰(CRAWL_ADMIN_TOKEN)을 입력해 주세요.');
+      return;
+    }
+    setTokenNotice(null);
+    onTriggerCrawl(request, { adminToken: trimmed, runAllBatched });
+  };
+
+  const handleRunLiveCrawlClick = () => {
+    if (crawlScope === 'all_batched') {
+      triggerWithTokenCheck({ dryRun: false, maxDocsPerAgency: 2 }, true);
+      return;
+    }
+    if (crawlScope === 'sample_4') {
+      triggerWithTokenCheck(
+        {
+          dryRun: false,
+          agencyIds: ['moe', 'seoul', 'busan', 'gyeongnam'],
+          maxDocsPerAgency: 2,
+          includeOpenGoKr: false,
+        },
+        false
+      );
+      return;
+    }
+    const agencyId = crawlScope.replace(/^agency:/, '');
+    triggerWithTokenCheck(
+      {
+        dryRun: false,
+        agencyIds: [agencyId],
+        maxDocsPerAgency: 3,
+        includeOpenGoKr: false,
+      },
+      false
+    );
+  };
 
   const formatCounts = useMemo(() => {
     return allDocs.reduce(
@@ -143,14 +223,14 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
           <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
-            <span>주간 정기 수집 (Cloud Scheduler)</span>
+            <span>일일 정기 수집 (Cloudflare Cron)</span>
             <Clock className="h-4 w-4 text-blue-600" />
           </div>
           <div className="mt-2 text-base font-bold text-slate-900">
             {batchSummary.lastRunAt}
           </div>
           <div className="mt-1 text-[11px] text-slate-500">
-            다음 실행: {batchSummary.nextRunAt}
+            {batchSummary.scheduledCron} · 다음: {batchSummary.nextRunAt}
           </div>
         </div>
 
@@ -196,54 +276,93 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
 
       {/* Live Crawl & Dry-Run Trigger Bar */}
       {onTriggerCrawl && (
-        <div className="flex flex-col gap-3 rounded-2xl border border-blue-200 bg-blue-50/60 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
-          <div className="text-xs text-slate-700">
-            <div className="font-bold text-[#1B365D]">
-              실시간 공개 자료실 수집 파이프라인 제어
+        <div className="rounded-2xl border border-blue-200 bg-blue-50/60 px-4 py-3.5 space-y-3">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div className="text-xs text-slate-700">
+              <div className="font-bold text-[#1B365D]">
+                실시간 공개 자료실 수집 파이프라인 제어
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-600">
+                {connectionMode === 'api_live'
+                  ? 'Cloudflare Workers 백엔드에 연결됨 · 관리자 토큰(CRAWL_ADMIN_TOKEN) 인증 후 18개 교육청 허용 도메인 점검(Dry-Run) 또는 즉시 수집을 실행할 수 있습니다.'
+                  : 'Cloudflare Workers 백엔드 연결 시 실시간 공개 자료실 수집 및 보안 점검을 여기서 바로 실행할 수 있습니다.'}
+              </div>
             </div>
-            <div className="mt-0.5 text-[11px] text-slate-600">
-              {connectionMode === 'api_live'
-                ? '18개 교육청 허용 도메인 보안 점검(Dry-Run) 또는 대표 기관(교육부·서울·부산·경남) 최신 공개 첨부파일을 즉시 수집합니다.'
-                : 'FastAPI 백엔드와 연결되면 실시간 공개 자료실 수집 및 보안 점검을 여기서 바로 실행할 수 있습니다.'}
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="relative">
+                <KeyRound className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={adminToken}
+                  onChange={(e) => handleTokenChange(e.target.value)}
+                  placeholder="CRAWL_ADMIN_TOKEN 입력"
+                  aria-label="관리자 수집 토큰"
+                  className="w-48 rounded-xl border border-slate-300 bg-white py-2 pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+
+              <select
+                value={crawlScope}
+                onChange={(e) => setCrawlScope(e.target.value)}
+                aria-label="수집 대상 범위"
+                disabled={isCrawling}
+                className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 focus:border-blue-600 focus:outline-none disabled:opacity-50"
+              >
+                <option value="all_batched">전국 18개 기관 전체 분할 수집 (3개씩 6배치)</option>
+                <option value="sample_4">대표 4개 기관 빠른 수집 (교육부·서울·부산·경남)</option>
+                {AGENCIES.map((agency) => (
+                  <option key={agency.id} value={`agency:${agency.id}`}>
+                    {agency.shortName} 단독 수집 ({agency.name})
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                disabled={connectionMode !== 'api_live' || isCrawling}
+                onClick={() => triggerWithTokenCheck({ dryRun: true }, false)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+                <span>공개 URL 보안 점검 (Dry-Run)</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={connectionMode !== 'api_live' || isCrawling}
+                onClick={handleRunLiveCrawlClick}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#1B365D] px-3.5 py-2 text-xs font-semibold text-white shadow-xs hover:bg-[#24477a] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {isCrawling ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Play className="h-3.5 w-3.5" />
+                )}
+                <span>{isCrawling ? '수집 파이프라인 실행 중...' : '지금 수집 실행'}</span>
+              </button>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              disabled={connectionMode !== 'api_live' || isCrawling}
-              onClick={() => onTriggerCrawl({ dryRun: true })}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
-              <span>공개 URL 보안 점검 (Dry-Run)</span>
-            </button>
+          {tokenNotice && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-900">
+              {tokenNotice}
+            </div>
+          )}
 
-            <button
-              type="button"
-              disabled={connectionMode !== 'api_live' || isCrawling}
-              onClick={() =>
-                onTriggerCrawl({
-                  dryRun: false,
-                  agencyIds: ['moe', 'seoul', 'busan', 'gyeongnam'],
-                  maxDocsPerAgency: 1,
-                  includeOpenGoKr: false,
-                })
-              }
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#1B365D] px-3.5 py-2 text-xs font-semibold text-white shadow-xs hover:bg-[#24477a] disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {isCrawling ? (
-                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Play className="h-3.5 w-3.5" />
-              )}
-              <span>
-                {isCrawling
-                  ? '수집 파이프라인 실행 중...'
-                  : '시범 실시간 수집 (교육부·서울·부산·경남)'}
-              </span>
-            </button>
-          </div>
+          {isCrawling && crawlProgress && (
+            <div className="flex items-center gap-2 rounded-xl border border-blue-200 bg-white/90 px-3 py-2 text-[11px] font-semibold text-[#1B365D]">
+              <RefreshCw className="h-3.5 w-3.5 animate-spin text-blue-600 shrink-0" />
+              <span>{crawlProgress}</span>
+            </div>
+          )}
+
+          {!isCrawling && lastCrawlSummary && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-[11px] font-medium text-emerald-900">
+              최근 수동 실행 결과: {lastCrawlSummary}
+            </div>
+          )}
         </div>
       )}
 
@@ -257,7 +376,7 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
                 type="text"
                 value={searchText}
                 onChange={(e) => setSearchText(e.target.value)}
-                placeholder="파일명, 기관명, GCS 경로 필터..."
+                placeholder="파일명, 기관명, 저장 경로 필터..."
                 className="w-full rounded-xl border border-slate-300 bg-slate-50 py-2 pl-9 pr-3 text-xs text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
               />
             </div>
@@ -354,7 +473,7 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
                 />
               </th>
               <th className="px-3 py-3 font-bold">기관 · 연도</th>
-              <th className="px-3 py-3 font-bold">파일명 및 GCS 경로</th>
+              <th className="px-3 py-3 font-bold">파일명 및 저장 경로</th>
               <th className="px-3 py-3 font-bold">포맷 · 변환</th>
               <th className="px-3 py-3 font-bold">수집 출처</th>
               <th className="px-4 py-3 font-bold text-right">열람 · 다운로드</th>

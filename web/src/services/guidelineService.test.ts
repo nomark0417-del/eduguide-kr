@@ -163,11 +163,16 @@ describe('ApiGuidelineService', () => {
     vi.stubGlobal('fetch', fetchMock);
     const service = new ApiGuidelineService('http://127.0.0.1:8000');
 
-    const okRes = await service.triggerCrawl({ dryRun: true });
+    const okRes = await service.triggerCrawl({ dryRun: true }, 'secret-crawl-token');
     expect(okRes.agenciesProcessed).toBe(18);
     expect(String(fetchMock.mock.calls[0][0])).toBe(
       'http://127.0.0.1:8000/api/crawl/run'
     );
+    const crawlInit = fetchMock.mock.calls[0][1] as RequestInit;
+    expect(crawlInit.headers).toEqual({
+      'Content-Type': 'application/json',
+      'X-Crawl-Token': 'secret-crawl-token',
+    });
 
     await expect(service.triggerCrawl({ dryRun: false })).rejects.toThrow(
       '유효하지 않은 수집 실행 토큰입니다.'

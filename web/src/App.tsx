@@ -16,7 +16,7 @@ import { LawThreeTierView } from './components/LawThreeTierView';
 import { PreviewModal, type PreviewModalTab } from './components/PreviewModal';
 import { SearchBarAndRag } from './components/SearchBarAndRag';
 import { TelegramSimulator } from './components/TelegramSimulator';
-import { getAgencyById, SOURCE_CHANNEL_LABELS } from './data/agencies';
+import { AGENCIES, getAgencyById, SOURCE_CHANNEL_LABELS } from './data/agencies';
 import { CRAWL_BATCH_SUMMARY, MOCK_GUIDELINES } from './data/mockGuidelines';
 import { MOCK_LAW_BUNDLES } from './data/mockLaws';
 import { guidelineService } from './services/guidelineService';
@@ -202,6 +202,8 @@ export function App() {
   const [isSearching, setIsSearching] = useState(false);
   const [isRagLoading, setIsRagLoading] = useState(false);
   const [isCrawling, setIsCrawling] = useState(false);
+  const [crawlProgress, setCrawlProgress] = useState<string | null>(null);
+  const [lastCrawlSummary, setLastCrawlSummary] = useState<string | null>(null);
 
   const [compareIds, setCompareIds] = useState<string[]>([]);
   const [bookmarkedIds, setBookmarkedIds] = useState<string[]>(() =>
@@ -442,11 +444,95 @@ export function App() {
     }));
   };
 
-  const handleTriggerCrawl = async (request: CrawlRunRequest) => {
+  const handleTriggerCrawl = async (
+    request: CrawlRunRequest,
+    options?: { adminToken?: string; runAllBatched?: boolean }
+  ) => {
     if (isCrawling) return;
     setIsCrawling(true);
+    setLastCrawlSummary(null);
+
     try {
-      const result = await guidelineService.triggerCrawl(request);
+      if (options?.runAllBatched) {
+        const batchSize = 3;
+        const batches: (typeof AGENCIES)[] = [];
+        for (let i = 0; i < AGENCIES.length; i += batchSize) {
+          batches.push(AGENCIES.slice(i, i + batchSize));
+        }
+
+        let totalDiscovered = 0;
+        let totalIngested = 0;
+        let totalSkipped = 0;
+        let totalErrors = 0;
+        let abortedAuthMsg: string | null = null;
+
+        for (let idx = 0; idx < batches.length; idx += 1) {
+          const slice = batches[idx];
+          const shortNames = slice.map((a) => a.shortName).join('·');
+          setCrawlProgress(
+            `배치 ${idx + 1}/${batches.length} (${shortNames}) 수집 중 · 누적 신규 ${totalIngested}건`
+          );
+
+          try {
+            const res = await guidelineService.triggerCrawl(
+              {
+                agencyIds: slice.map((a) => a.id),
+                maxDocsPerAgency: request.maxDocsPerAgency ?? 2,
+                dryRun: false,
+                includeOpenGoKr: false,
+              },
+              options.adminToken
+            );
+            if (!res) {
+              setToastMessage('로컬 목업 모드에서는 실시간 수집을 실행할 수 없습니다.');
+              return;
+            }
+            totalDiscovered += res.documentsDiscovered;
+            totalIngested += res.documentsIngested;
+            totalSkipped += res.documentsSkippedDuplicate;
+            totalErrors += res.errors.length;
+          } catch (batchErr) {
+            const msg =
+              batchErr instanceof Error
+                ? batchErr.message
+                : '배치 수집 중 오류가 발생했습니다.';
+            if (msg.includes('(403)') || msg.includes('유효하지 않은 수집 실행 토큰')) {
+              abortedAuthMsg = msg;
+              break;
+            }
+            totalErrors += 1;
+          }
+        }
+
+        const [docs, filtered, summary] = await Promise.all([
+          guidelineService.getAllGuidelines(),
+          guidelineService.listGuidelines(filters),
+          guidelineService.getBatchSummary(),
+        ]);
+        if (docs.length > 0) setAllDocs(docs);
+        setFilteredDocs(filtered);
+        if (summary) setBatchSummary(summary);
+
+        if (abortedAuthMsg) {
+          setLastCrawlSummary(abortedAuthMsg);
+          setToastMessage(abortedAuthMsg);
+          return;
+        }
+
+        const summaryMsg = `18개 기관 분할 수집 완료 (${batches.length}배치) · 발견 ${totalDiscovered}건 · 신규 적재 ${totalIngested}건 · 중복 제외 ${totalSkipped}건${
+          totalErrors > 0 ? ` · 오류/지연 ${totalErrors}건` : ''
+        }`;
+        setLastCrawlSummary(summaryMsg);
+        setToastMessage(summaryMsg);
+        return;
+      }
+
+      setCrawlProgress(
+        request.dryRun
+          ? '18개 교육청 공개 URL 보안 점검 중...'
+          : '선택 기관 최신 공개 자료실 수집 중...'
+      );
+      const result = await guidelineService.triggerCrawl(request, options?.adminToken);
       if (!result) {
         setToastMessage('로컬 목업 모드에서는 실시간 수집을 실행할 수 없습니다.');
         return;
@@ -462,22 +548,24 @@ export function App() {
       if (summary) setBatchSummary(summary);
 
       if (result.dryRun) {
-        setToastMessage(
-          `공개 URL 보안 점검 완료 (${result.agenciesProcessed}개 기관, 대상 게시판 ${result.documentsDiscovered}건 검증 · 차단 ${result.blockedUrls.length}건)`
-        );
+        const msg = `공개 URL 보안 점검 완료 (${result.agenciesProcessed}개 기관, 대상 게시판 ${result.documentsDiscovered}건 검증 · 차단 ${result.blockedUrls.length}건)`;
+        setLastCrawlSummary(msg);
+        setToastMessage(msg);
       } else {
         const errSuffix =
-          result.errors.length > 0 ? ` · 오류 ${result.errors.length}건` : '';
-        setToastMessage(
-          `실시간 수집 완료: 발견 ${result.documentsDiscovered}건 · 신규 적재 ${result.documentsIngested}건 · 중복 제외 ${result.documentsSkippedDuplicate}건${errSuffix}`
-        );
+          result.errors.length > 0 ? ` · 오류/지연 ${result.errors.length}건` : '';
+        const msg = `실시간 수집 완료: 발견 ${result.documentsDiscovered}건 · 신규 적재 ${result.documentsIngested}건 · 중복 제외 ${result.documentsSkippedDuplicate}건${errSuffix}`;
+        setLastCrawlSummary(msg);
+        setToastMessage(msg);
       }
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : '수집 파이프라인 실행 중 오류가 발생했습니다.';
+      setLastCrawlSummary(msg);
       setToastMessage(msg);
     } finally {
       setIsCrawling(false);
+      setCrawlProgress(null);
     }
   };
 
@@ -701,6 +789,8 @@ export function App() {
             bookmarkedIds={bookmarkedIds}
             connectionMode={connectionMode}
             isCrawling={isCrawling}
+            crawlProgress={crawlProgress}
+            lastCrawlSummary={lastCrawlSummary}
             onTriggerCrawl={handleTriggerCrawl}
             onToggleBookmark={handleToggleBookmark}
             onOpenPreview={(docId) => handleOpenPreview(docId)}
