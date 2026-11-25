@@ -1,0 +1,26 @@
+# Dependencies & virtual environments
+node_modules/
+.venv/
+backend/.venv/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Environment & secrets
+.env
+**/.env
+!.env.example
+!**/.env.example
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+
+# Build outputs & local simulated cloud storage
+dist/
+web/dist/
+*.tsbuildinfo
+.wrangler/
+backend/.local_storage/
+.DS_Store
+Thumbs.db

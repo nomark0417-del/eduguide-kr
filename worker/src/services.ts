@@ -1,0 +1,761 @@
+import { getAgencyById, SOURCE_CHANNEL_LABELS } from '../../web/src/data/agencies';
+import { MOCK_LAW_BUNDLES } from '../../web/src/data/mockLaws';
+import type {
+  LawBundle,
+  LawSearchResponse,
+  LawSearchResultItem,
+  LegalBasisCitation,
+  RagAnswer,
+  RagCitation,
+  TelegramBotReply,
+} from '../../web/src/types/guideline';
+import { findLegalBasisForQuery, searchLawRows } from '../../web/src/utils/law';
+import {
+  filterAndRankGuidelines,
+  findBestSnippet,
+  generateRagAnswer,
+} from '../../web/src/utils/search';
+import { getGuidelineById, loadAllGuidelines } from './repository';
+import { assertPublicUrl, signDownloadToken } from './security';
+
+const LAW_SEARCH_ENDPOINT = 'https://www.law.go.kr/DRF/lawSearch.do';
+const LAW_SERVICE_ENDPOINT = 'https://www.law.go.kr/DRF/lawService.do';
+
+function matchBundleId(lawName: string): string | null {
+  for (const b of MOCK_LAW_BUNDLES) {
+    if (lawName.includes(b.statuteName) || b.title.includes(lawName)) {
+      return b.id;
+    }
+  }
+  return null;
+}
+
+export async function askGeminiRag(
+  db: D1Database,
+  env: Env,
+  query: string,
+  includeDeprecated = false
+): Promise<RagAnswer> {
+  const allDocs = await loadAllGuidelines(db);
+  const trimmed = query.trim();
+
+  if (!trimmed) {
+    return {
+      query,
+      summary: '검색어를 입력하시면 현행 지침과 연계 상위 법령을 요약해 드립니다.',
+      keyPoints: [],
+      citations: [],
+      legalBasis: [],
+      excludedDeprecatedCount: 0,
+      engineLabel: 'Cloudflare D1 RAG',
+    };
+  }
+
+  const deprecatedMatches = filterAndRankGuidelines(
+    allDocs.filter((d) => d.status === 'deprecated'),
+    {
+      query: trimmed,
+      agencyIds: [],
+      categories: [],
+      years: [],
+      formats: [],
+      sourceChannels: [],
+      activeOnly: false,
+      sortBy: 'relevance',
+    }
+  );
+
+  const currentMatches = filterAndRankGuidelines(allDocs, {
+    query: trimmed,
+    agencyIds: [],
+    categories: [],
+    years: [],
+    formats: [],
+    sourceChannels: [],
+    activeOnly: !includeDeprecated,
+    sortBy: 'relevance',
+  });
+
+  const legalBasis = findLegalBasisForQuery(trimmed, MOCK_LAW_BUNDLES, 3);
+  const topDocs = currentMatches.slice(0, 3);
+  const citations: RagCitation[] = [];
+  const keyPoints: string[] = [];
+
+  topDocs.forEach((doc, idx) => {
+    const agency = getAgencyById(doc.agencyId);
+    const snippet = findBestSnippet(doc, trimmed);
+    const section =
+      doc.sections.find((s) => s.id === snippet?.sectionId) ?? doc.sections[0];
+    const index = idx + 1;
+
+    citations.push({
+      index,
+      docId: doc.id,
+      docTitle: doc.title,
+      agencyShortName: agency.shortName,
+      year: doc.year,
+      sectionId: section?.id ?? `${doc.id}-s1`,
+      clauseNumber: section?.clauseNumber ?? '요약',
+      page: section?.page ?? 1,
+      excerpt: snippet?.text ?? doc.summary,
+    });
+
+    keyPoints.push(
+      `[${index}] ${agency.shortName}(${doc.year}) · ${section?.clauseNumber ?? '요약'} ${section?.title ?? doc.title} (p.${section?.page ?? 1}): ${snippet?.text ?? doc.summary}`
+    );
+  });
+
+  const apiKey = (env.GEMINI_API_KEY ?? '').trim();
+  const model = (env.GEMINI_MODEL ?? 'gemini-2.5-flash').trim() || 'gemini-2.5-flash';
+
+  if (apiKey && (topDocs.length > 0 || legalBasis.length > 0)) {
+    try {
+      const contextLines = [
+        ...keyPoints,
+        ...legalBasis.map(
+          (b) => `[법령] ${b.lawName} ${b.articleNumber} (${b.articleTitle}): ${b.summary}`
+        ),
+      ].join('\n');
+
+      const prompt = [
+        '당신은 대한민국 교육부 및 17개 시도교육청 공개 지침 안내 어시스턴트입니다.',
+        '아래 제공된 현행 지침과 법령 근거만을 바탕으로 질문에 간결하고 정확하게 한국어 2~3문장으로 답하세요.',
+        '근거에 없는 수치나 처분 기준을 임의로 지어내지 마세요.',
+        '',
+        `질의: ${trimmed}`,
+        '',
+        '근거 자료:',
+        contextLines,
+      ].join('\n');
+
+      const body: Record<string, unknown> = {
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.2, maxOutputTokens: 420 },
+      };
+
+      const fileSearchStore = (env.GEMINI_FILE_SEARCH_STORE_NAME ?? '').trim();
+      if (fileSearchStore) {
+        body.tools = [
+          {
+            file_search: {
+              file_search_store_names: [fileSearchStore],
+              ...(includeDeprecated
+                ? {}
+                : { metadata_filter: 'status != "deprecated"' }),
+            },
+          },
+        ];
+      }
+
+      const resp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify(body),
+        }
+      );
+
+      if (resp.ok) {
+        const json = (await resp.json()) as {
+          candidates?: Array<{
+            content?: { parts?: Array<{ text?: string }> };
+          }>;
+        };
+        const liveText =
+          json.candidates?.[0]?.content?.parts
+            ?.map((p) => p.text ?? '')
+            .join('')
+            .trim() ?? '';
+
+        if (liveText) {
+          return {
+            query: trimmed,
+            summary: liveText,
+            keyPoints,
+            citations,
+            legalBasis,
+            excludedDeprecatedCount: deprecatedMatches.length,
+            engineLabel: `Gemini (${model}) · Cloudflare D1 RAG`,
+          };
+        }
+      }
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          message: 'gemini_rag_fallback',
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    }
+  }
+
+  const localFallback = generateRagAnswer(trimmed, allDocs);
+  if (localFallback) {
+    return {
+      ...localFallback,
+      legalBasis,
+      excludedDeprecatedCount: deprecatedMatches.length,
+      engineLabel: 'Cloudflare Workers D1 폴백 엔진 · 현행 지침 우선 필터',
+    };
+  }
+
+  return {
+    query: trimmed,
+    summary:
+      '현행 공개 지침·매뉴얼에서 직접 일치하는 조항을 찾지 못했습니다. 핵심 키워드로 다시 검색해 주세요.',
+    keyPoints: [],
+    citations: [],
+    legalBasis,
+    excludedDeprecatedCount: deprecatedMatches.length,
+    engineLabel: 'Cloudflare Workers D1 폴백 엔진 · 현행 지침 우선 필터',
+  };
+}
+
+function parseLawSearchJson(
+  payload: unknown,
+  target: 'law' | 'admrul' | 'ordin'
+): LawSearchResultItem[] {
+  const obj = (payload ?? {}) as Record<string, unknown>;
+  const container = (obj.LawSearch ??
+    obj.AdmRulSearch ??
+    obj.OrdinSearch ??
+    obj) as Record<string, unknown>;
+  let rawList =
+    container.law ?? container.admrul ?? container.ordin ?? ([] as unknown[]);
+  if (rawList && !Array.isArray(rawList) && typeof rawList === 'object') {
+    rawList = [rawList];
+  }
+  if (!Array.isArray(rawList)) return [];
+
+  const items: LawSearchResultItem[] = [];
+  for (const rowAny of rawList) {
+    const row = (rowAny ?? {}) as Record<string, unknown>;
+    const name = String(
+      row['법령명한글'] ?? row['행정규칙명'] ?? row['자치법규명'] ?? ''
+    ).trim();
+    if (!name) continue;
+    const lawId = String(
+      row['법령ID'] ?? row['행정규칙ID'] ?? row['자치법규ID'] ?? ''
+    ).trim();
+    const mstId = String(
+      row['법령일련번호'] ??
+        row['행정규칙일련번호'] ??
+        row['자치법규일련번호'] ??
+        ''
+    ).trim();
+    const detailPath = String(row['법령상세링크'] ?? '').trim();
+    const lawUrl = detailPath.startsWith('/')
+      ? `https://www.law.go.kr${detailPath}`
+      : `https://www.law.go.kr/법령/${encodeURIComponent(name)}`;
+
+    items.push({
+      lawName: name,
+      lawId: lawId || mstId,
+      mstId: mstId || lawId,
+      target,
+      promulgationDate: String(row['공포일자'] ?? ''),
+      effectiveDate: String(row['시행일자'] ?? ''),
+      ministryOrAgency: String(row['소관부처명'] ?? row['지자체기관명'] ?? ''),
+      lawGoKrUrl: lawUrl,
+      matchedBundleId: matchBundleId(name),
+    });
+  }
+  return items;
+}
+
+async function getCachedLawPayload<T>(
+  db: D1Database,
+  cacheKey: string
+): Promise<T | null> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const row = await db
+    .prepare('SELECT expires_at, payload_json FROM law_cache WHERE cache_key = ?')
+    .bind(cacheKey)
+    .first<{ expires_at: number; payload_json: string }>();
+
+  if (!row || Number(row.expires_at) <= nowSec) return null;
+  try {
+    return JSON.parse(row.payload_json) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function setCachedLawPayload(
+  db: D1Database,
+  cacheKey: string,
+  payload: unknown,
+  ttlSeconds: number
+): Promise<void> {
+  const expiresAt = Math.floor(Date.now() / 1000) + Math.max(1, ttlSeconds);
+  await db
+    .prepare(
+      `INSERT INTO law_cache (cache_key, expires_at, payload_json)
+       VALUES (?, ?, ?)
+       ON CONFLICT(cache_key) DO UPDATE SET
+         expires_at = excluded.expires_at,
+         payload_json = excluded.payload_json`
+    )
+    .bind(cacheKey, expiresAt, JSON.stringify(payload))
+    .run();
+}
+
+export async function searchLawsProxy(
+  db: D1Database,
+  env: Env,
+  query: string,
+  target: 'law' | 'admrul' | 'ordin' = 'law'
+): Promise<LawSearchResponse> {
+  const cacheKey = `search:${target}:${query.trim().toLowerCase()}`;
+  const cached = await getCachedLawPayload<LawSearchResponse>(db, cacheKey);
+  if (cached) return cached;
+
+  const rowMatches = searchLawRows(MOCK_LAW_BUNDLES, query);
+  const seenBundles = new Set<string>();
+  const matchedBundles: LawBundle[] = [];
+  const seedItems: LawSearchResultItem[] = [];
+
+  for (const m of rowMatches) {
+    if (seenBundles.has(m.bundle.id)) continue;
+    seenBundles.add(m.bundle.id);
+    matchedBundles.push(m.bundle);
+    seedItems.push({
+      lawName: m.bundle.statuteName,
+      lawId: m.bundle.lawId,
+      mstId: m.bundle.mstId,
+      target,
+      promulgationDate: '',
+      effectiveDate: m.bundle.effectiveDate,
+      ministryOrAgency: '교육부',
+      lawGoKrUrl: m.bundle.lawGoKrUrl,
+      matchedBundleId: m.bundle.id,
+    });
+  }
+
+  const lawOc = (env.LAW_API_OC ?? '').trim();
+  const ttl = Number(env.LAW_CACHE_TTL_SECONDS ?? '3600') || 3600;
+
+  if (lawOc && query.trim()) {
+    try {
+      assertPublicUrl(LAW_SEARCH_ENDPOINT);
+      const url = new URL(LAW_SEARCH_ENDPOINT);
+      url.searchParams.set('OC', lawOc);
+      url.searchParams.set('target', target);
+      url.searchParams.set('type', 'JSON');
+      url.searchParams.set('query', query.trim());
+      url.searchParams.set('display', '20');
+
+      const resp = await fetch(url.toString());
+      if (resp.ok) {
+        const text = await resp.text();
+        if (text.trim().startsWith('{') || text.trim().startsWith('[')) {
+          const liveItems = parseLawSearchJson(JSON.parse(text), target);
+          if (liveItems.length > 0) {
+            const liveRes: LawSearchResponse = {
+              query,
+              target,
+              sourceMode: 'live',
+              items: liveItems,
+              bundles: matchedBundles,
+            };
+            await setCachedLawPayload(db, cacheKey, liveRes, ttl);
+            return liveRes;
+          }
+        }
+      }
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          message: 'law_search_fallback',
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    }
+  }
+
+  const seedRes: LawSearchResponse = {
+    query,
+    target,
+    sourceMode: 'seed',
+    items: seedItems,
+    bundles: matchedBundles,
+  };
+  await setCachedLawPayload(db, cacheKey, seedRes, ttl);
+  return seedRes;
+}
+
+export async function fetchLawServiceProxy(
+  db: D1Database,
+  env: Env,
+  target: 'law' | 'thdCmp' | 'admrul' | 'ordin',
+  lawId: string
+): Promise<Record<string, unknown>> {
+  const cacheKey = `service:${target}:${lawId}`;
+  const cached = await getCachedLawPayload<Record<string, unknown>>(db, cacheKey);
+  if (cached) return cached;
+
+  const lawOc = (env.LAW_API_OC ?? '').trim();
+  const ttl = Number(env.LAW_CACHE_TTL_SECONDS ?? '3600') || 3600;
+
+  if (lawOc) {
+    try {
+      assertPublicUrl(LAW_SERVICE_ENDPOINT);
+      const url = new URL(LAW_SERVICE_ENDPOINT);
+      url.searchParams.set('OC', lawOc);
+      url.searchParams.set('target', target);
+      url.searchParams.set('ID', lawId);
+      url.searchParams.set('type', 'JSON');
+      const resp = await fetch(url.toString());
+      if (resp.ok) {
+        const text = await resp.text();
+        const data = text.trim().startsWith('{')
+          ? JSON.parse(text)
+          : { rawXml: text };
+        const out = { sourceMode: 'live', target, id: lawId, data };
+        await setCachedLawPayload(db, cacheKey, out, ttl);
+        return out;
+      }
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          message: 'law_service_fallback',
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    }
+  }
+
+  for (const bundle of MOCK_LAW_BUNDLES) {
+    if (bundle.lawId === lawId || bundle.mstId === lawId || bundle.id === lawId) {
+      const out = { sourceMode: 'seed', target, id: lawId, data: bundle };
+      await setCachedLawPayload(db, cacheKey, out, ttl);
+      return out;
+    }
+  }
+
+  return { sourceMode: 'seed', target, id: lawId, data: null };
+}
+
+export async function buildSignedUrlResponse(
+  docId: string,
+  originUrl: string,
+  db: D1Database,
+  env: Env
+) {
+  const doc = await getGuidelineById(db, docId);
+  if (!doc) return null;
+
+  const expiresTs = Math.floor(Date.now() / 1000) + 15 * 60;
+  const expiresAt = new Intl.DateTimeFormat('ko-KR', {
+    timeZone: 'Asia/Seoul',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(new Date(expiresTs * 1000));
+
+  const sig = await signDownloadToken(
+    doc.id,
+    doc.sha256Short,
+    expiresTs,
+    env.CRAWL_ADMIN_TOKEN ?? ''
+  );
+
+  const base = originUrl.replace(/\/+$/, '');
+  const contentType =
+    doc.fileFormat === 'pdf'
+      ? 'application/pdf'
+      : doc.fileFormat === 'hwpx'
+        ? 'application/vnd.hancom.hwpx'
+        : 'application/x-hwp';
+
+  return {
+    doc,
+    payload: {
+      docId: doc.id,
+      signedUrl: `${base}/api/guidelines/${encodeURIComponent(doc.id)}/download?expires=${expiresTs}&sig=${sig}`,
+      expiresAt,
+      fileName: doc.fileName,
+      contentType,
+      downloadMode: 'local_api' as const,
+    },
+  };
+}
+
+function getOrdinancesForRow(rowId: string) {
+  for (const bundle of MOCK_LAW_BUNDLES) {
+    for (const row of bundle.rows) {
+      if (row.id === rowId) return row.relatedOrdinances ?? [];
+    }
+  }
+  return [];
+}
+
+export interface TelegramReplyWithKeyboard extends TelegramBotReply {
+  inlineKeyboard: Array<Array<Record<string, unknown>>>;
+}
+
+export async function simulateTelegramReply(
+  db: D1Database,
+  env: Env,
+  query: string,
+  baseWebUrl: string
+): Promise<TelegramReplyWithKeyboard> {
+  const cleaned = query.startsWith('/law')
+    ? query.slice('/law'.length).trim()
+    : query.trim();
+
+  const allDocs = await loadAllGuidelines(db);
+  const rag = await askGeminiRag(db, env, cleaned || '학교회계 이월금', false);
+  const matches = filterAndRankGuidelines(allDocs, {
+    query: cleaned,
+    agencyIds: [],
+    categories: [],
+    years: [],
+    formats: [],
+    sourceChannels: [],
+    activeOnly: true,
+    sortBy: 'relevance',
+  }).slice(0, 2);
+
+  const references = matches.map((doc) => {
+    const agency = getAgencyById(doc.agencyId);
+    const snippet = findBestSnippet(doc, cleaned);
+    const section =
+      doc.sections.find((s) => s.id === snippet?.sectionId) ?? doc.sections[0];
+    return {
+      docId: doc.id,
+      docTitle: doc.title,
+      agencyShortName: agency.shortName,
+      year: doc.year,
+      sectionId: section?.id ?? `${doc.id}-s1`,
+      clauseNumber: section?.clauseNumber ?? '요약',
+      page: section?.page ?? 1,
+      sourceUrl: doc.sourceUrl,
+      snippet: snippet?.text ?? doc.summary,
+    };
+  });
+
+  const inlineKeyboard: Array<Array<Record<string, unknown>>> = [];
+  const cleanBaseWeb = baseWebUrl.replace(/\/+$/, '');
+  const legalBasis: LegalBasisCitation[] = rag.legalBasis ?? [];
+  let answerText = '';
+
+  if (references.length === 0) {
+    answerText =
+      '관련된 현행 공개 지침을 찾지 못했습니다.\n예시: "서울 학원 교습비 미게시 1차 처분은?", "경기 학교운영위원회 회의록 공개 기한?"';
+  } else {
+    const primary = references[0];
+    const docObj = allDocs.find((d) => d.id === primary.docId);
+    const sourceNote =
+      docObj?.sourceChannel === 'open_go_kr_partial'
+        ? '\n⚠️ 참고: 일부 부록은 open.go.kr 공동·간편인증 필요(부분공개)'
+        : '';
+    const deprecatedNote =
+      rag.excludedDeprecatedCount > 0
+        ? `\n🛡️ 구버전·폐지 지침 ${rag.excludedDeprecatedCount}건은 자동 제외됨`
+        : '';
+    const lawLine =
+      legalBasis.length > 0
+        ? `\n⚖️ 상위 법령: ${legalBasis[0].lawName} ${legalBasis[0].articleNumber}`
+        : '';
+
+    answerText = [
+      `📌 [${primary.agencyShortName} · ${primary.year}] 근거 확인 완료`,
+      `• 지침명: ${primary.docTitle}`,
+      `• 해당 조항: ${primary.clauseNumber} (p.${primary.page})`,
+      `• 핵심 내용: ${primary.snippet}`,
+      docObj ? `• 출처 구분: ${SOURCE_CHANNEL_LABELS[docObj.sourceChannel].badgeText}` : '',
+      lawLine.trimStart(),
+      deprecatedNote.trimStart(),
+      sourceNote.trimStart(),
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    inlineKeyboard.push([
+      {
+        text: '📄 웹앱에서 원문 열기',
+        url: `${cleanBaseWeb}/?doc=${encodeURIComponent(primary.docId)}&section=${encodeURIComponent(primary.sectionId)}`,
+      },
+      {
+        text: '📥 임시 다운로드 링크',
+        callback_data: `signed:${primary.docId}`,
+      },
+    ]);
+
+    if (legalBasis.length > 0) {
+      const basis = legalBasis[0];
+      const row2: Array<Record<string, unknown>> = [
+        {
+          text: '⚖️ 법령 3단 비교 보기',
+          url: `${cleanBaseWeb}/?tab=law&bundle=${encodeURIComponent(basis.bundleId)}&row=${encodeURIComponent(basis.rowId)}`,
+        },
+      ];
+      if (getOrdinancesForRow(basis.rowId).length > 0) {
+        row2.push({
+          text: '🏛️ 시도별 조례 비교',
+          callback_data: `ordinance:${basis.rowId}`,
+        });
+      }
+      inlineKeyboard.push(row2);
+    }
+  }
+
+  const timeStr = new Intl.DateTimeFormat('ko-KR', {
+    timeZone: 'Asia/Seoul',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(new Date());
+
+  return {
+    id: `tg-${Date.now()}`,
+    query,
+    answerText,
+    references,
+    legalBasis,
+    excludedDeprecatedCount: rag.excludedDeprecatedCount,
+    timestamp: timeStr,
+    inlineKeyboard,
+  };
+}
+
+async function sendTelegramApi(
+  env: Env,
+  method: string,
+  payload: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  const token = (env.TELEGRAM_BOT_TOKEN ?? '').trim();
+  if (!token) {
+    return { sent: false, mode: 'dry_run', method, payload };
+  }
+  const resp = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+  return { sent: resp.ok, mode: 'live', method, response: data };
+}
+
+export async function handleTelegramWebhook(
+  db: D1Database,
+  env: Env,
+  update: Record<string, unknown>,
+  baseWebUrl: string
+): Promise<Record<string, unknown>> {
+  if (update.callback_query && typeof update.callback_query === 'object') {
+    const cb = update.callback_query as Record<string, unknown>;
+    const cbId = String(cb.id ?? '');
+    const cbData = String(cb.data ?? '');
+    const msgObj = cb.message as Record<string, unknown> | undefined;
+    const chatObj = msgObj?.chat as Record<string, unknown> | undefined;
+    const chatId = chatObj?.id;
+
+    let replyText = '요청하신 정보를 처리했습니다.';
+    if (cbData.startsWith('signed:')) {
+      const docId = cbData.slice('signed:'.length);
+      const built = await buildSignedUrlResponse(docId, baseWebUrl, db, env);
+      if (built) {
+        replyText = `📥 임시 보안 다운로드 링크 (만료 ${built.payload.expiresAt})\n• 파일명: ${built.payload.fileName}\n• 링크: ${built.payload.signedUrl}`;
+      } else {
+        replyText = `문서를 찾을 수 없습니다: ${docId}`;
+      }
+    } else if (cbData.startsWith('ordinance:')) {
+      const rowId = cbData.slice('ordinance:'.length);
+      const ordinances = getOrdinancesForRow(rowId);
+      if (ordinances.length > 0) {
+        const lines = ['🏛️ 시도교육청 조례 비교 요약'];
+        for (const o of ordinances) {
+          const short = getAgencyById(o.agencyId).shortName;
+          lines.push(`• [${short}] ${o.articleNumber} ${o.articleTitle}: ${o.content}`);
+        }
+        replyText = lines.join('\n');
+      } else {
+        replyText = '해당 조항에 연계된 시도 조례 비교 데이터가 없습니다.';
+      }
+    }
+
+    const telegramAck = await sendTelegramApi(env, 'answerCallbackQuery', {
+      callback_query_id: cbId,
+    });
+    const telegramMessage =
+      chatId !== undefined
+        ? await sendTelegramApi(env, 'sendMessage', {
+            chat_id: chatId,
+            text: replyText,
+          })
+        : null;
+
+    return {
+      ok: true,
+      type: 'callback_query',
+      callbackData: cbData,
+      replyText,
+      telegramAck,
+      telegramMessage,
+    };
+  }
+
+  const message = (update.message ?? update.edited_message) as
+    | Record<string, unknown>
+    | undefined;
+  if (!message) {
+    return { ok: true, ignored: true, reason: 'unsupported_update' };
+  }
+
+  const chatObj = message.chat as Record<string, unknown> | undefined;
+  const chatId = chatObj?.id;
+  const text = String(message.text ?? '').trim();
+  const cleanBaseWeb = baseWebUrl.replace(/\/+$/, '');
+
+  if (text === '/start' || text === '/help') {
+    const welcomeText =
+      '📚 전국 시도교육청·교육부 지침·매뉴얼 & 국가법령 봇입니다.\n\n' +
+      '질문을 자연어로 보내시면 현행 지침명·조항·페이지와 상위 법령을 즉시 회신합니다.\n' +
+      '• 예시: 서울 학원 교습비 미게시 1차 처분은?\n' +
+      '• 법령 검색: /law 심야 교습시간';
+    const keyboard = [
+      [{ text: '🔎 통합 검색 웹앱 열기', url: cleanBaseWeb }],
+      [{ text: '⚖️ 법령 3단 비교 열기', url: `${cleanBaseWeb}/?tab=law` }],
+    ];
+    const telegramSend =
+      chatId !== undefined
+        ? await sendTelegramApi(env, 'sendMessage', {
+            chat_id: chatId,
+            text: welcomeText,
+            reply_markup: { inline_keyboard: keyboard },
+          })
+        : null;
+
+    return {
+      ok: true,
+      type: 'command',
+      text: welcomeText,
+      inlineKeyboard: keyboard,
+      telegramSend,
+    };
+  }
+
+  const reply = await simulateTelegramReply(db, env, text, cleanBaseWeb);
+  const telegramSend =
+    chatId !== undefined
+      ? await sendTelegramApi(env, 'sendMessage', {
+          chat_id: chatId,
+          text: reply.answerText,
+          reply_markup: { inline_keyboard: reply.inlineKeyboard },
+        })
+      : null;
+
+  return {
+    ok: true,
+    type: 'message',
+    reply,
+    telegramSend,
+  };
+}

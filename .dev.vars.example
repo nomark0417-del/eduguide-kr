@@ -1,0 +1,8 @@
+# Cloudflare Workers 로컬 개발 시크릿 (실제 키를 입력한 .dev.vars는 .gitignore로 보호됩니다)
+GEMINI_API_KEY=
+GEMINI_FILE_SEARCH_STORE_NAME=
+LAW_API_OC=
+OPEN_GO_KR_API_KEY=
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_WEBHOOK_SECRET=
+CRAWL_ADMIN_TOKEN=

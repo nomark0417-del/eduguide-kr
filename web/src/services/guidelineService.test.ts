@@ -1,0 +1,176 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ApiGuidelineService } from './guidelineService';
+import type { SearchFilters } from '../types/guideline';
+
+const BASE_FILTERS: SearchFilters = {
+  query: '이월금',
+  agencyIds: ['seoul'],
+  categories: ['학교회계·예산'],
+  years: [2026],
+  formats: ['hwpx'],
+  sourceChannels: ['agency_portal'],
+  activeOnly: true,
+  sortBy: 'relevance',
+};
+
+describe('ApiGuidelineService', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('calls /health, /api/guidelines, /api/rag/ask, and /api/laws/search with expected URLs and payloads', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/health')) {
+        return new Response(
+          JSON.stringify({
+            status: 'ok',
+            modes: {
+              gcs: 'local_fallback',
+              firestore: 'local_json',
+              geminiFileSearch: 'local_fallback',
+              lawApi: 'seed_fallback',
+              telegram: 'dry_run',
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/api/guidelines?')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith('/api/rag/ask')) {
+        return new Response(
+          JSON.stringify({
+            query: '이월금',
+            summary: '요약',
+            keyPoints: [],
+            citations: [],
+            legalBasis: [],
+            excludedDeprecatedCount: 1,
+            engineLabel: 'test-engine',
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/api/laws/search?')) {
+        return new Response(
+          JSON.stringify({
+            query: '교습시간',
+            target: 'admrul',
+            sourceMode: 'live',
+            items: [],
+            bundles: [],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    vi.stubGlobal('fetch', fetchMock);
+    const service = new ApiGuidelineService('http://127.0.0.1:8000/');
+
+    const health = await service.getBackendHealth();
+    expect(health?.status).toBe('ok');
+
+    await service.listGuidelines(BASE_FILTERS);
+    const listCallUrl = String(fetchMock.mock.calls[1][0]);
+    expect(listCallUrl).toContain('http://127.0.0.1:8000/api/guidelines?');
+    expect(listCallUrl).toContain('q=%EC%9D%B4%EC%9B%94%EA%B8%88');
+    expect(listCallUrl).toContain('agencyIds=seoul');
+    expect(listCallUrl).toContain('activeOnly=true');
+    expect(listCallUrl).toContain('sortBy=relevance');
+
+    const rag = await service.askRag('이월금', true);
+    expect(rag?.engineLabel).toBe('test-engine');
+    const ragInit = fetchMock.mock.calls[2][1] as RequestInit;
+    expect(ragInit.method).toBe('POST');
+    expect(JSON.parse(String(ragInit.body))).toEqual({
+      query: '이월금',
+      includeDeprecated: true,
+    });
+
+    const lawSearch = await service.searchLawsRemote('교습시간', 'admrul');
+    expect(lawSearch.sourceMode).toBe('live');
+    expect(String(fetchMock.mock.calls[3][0])).toContain(
+      '/api/laws/search?query=%EA%B5%90%EC%8A%B5%EC%8B%9C%EA%B0%84&target=admrul'
+    );
+
+    expect(service.getPdfPreviewUrl('seoul-budget-2026')).toBe(
+      'http://127.0.0.1:8000/api/guidelines/seoul-budget-2026/pdf'
+    );
+  });
+
+  it('safely falls back to MockGuidelineService when backend network fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new Error('ECONNREFUSED');
+      })
+    );
+
+    const service = new ApiGuidelineService('http://127.0.0.1:8000');
+
+    expect(await service.getBackendHealth()).toBeNull();
+
+    const guidelines = await service.listGuidelines({
+      ...BASE_FILTERS,
+      agencyIds: [],
+      categories: [],
+      years: [],
+      formats: [],
+      sourceChannels: [],
+    });
+    expect(guidelines.length).toBeGreaterThan(0);
+
+    const rag = await service.askRag('이월금');
+    expect(rag).not.toBeNull();
+    expect(rag?.citations.length).toBeGreaterThan(0);
+
+    const lawResp = await service.searchLawsRemote('교습시간', 'law');
+    expect(lawResp.sourceMode).toBe('seed');
+    expect(lawResp.items.length).toBeGreaterThan(0);
+  });
+
+  it('sends POST /api/crawl/run in triggerCrawl and surfaces server error detail', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            batchId: 'batch-1',
+            dryRun: true,
+            startedAt: '2026-11-25T00:00:00',
+            finishedAt: '2026-11-25T00:00:01',
+            agenciesProcessed: 18,
+            documentsDiscovered: 27,
+            documentsIngested: 0,
+            documentsSkippedDuplicate: 0,
+            blockedUrls: [],
+            errors: [],
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ detail: '유효하지 않은 수집 실행 토큰입니다.' }),
+          { status: 403, statusText: 'Forbidden' }
+        )
+      );
+
+    vi.stubGlobal('fetch', fetchMock);
+    const service = new ApiGuidelineService('http://127.0.0.1:8000');
+
+    const okRes = await service.triggerCrawl({ dryRun: true });
+    expect(okRes.agenciesProcessed).toBe(18);
+    expect(String(fetchMock.mock.calls[0][0])).toBe(
+      'http://127.0.0.1:8000/api/crawl/run'
+    );
+
+    await expect(service.triggerCrawl({ dryRun: false })).rejects.toThrow(
+      '유효하지 않은 수집 실행 토큰입니다.'
+    );
+  });
+});

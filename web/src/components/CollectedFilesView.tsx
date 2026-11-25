@@ -1,0 +1,564 @@
+import React, { useMemo, useState } from 'react';
+import {
+  Bookmark,
+  BookmarkCheck,
+  CheckCircle2,
+  Clock,
+  Cloud,
+  Download,
+  ExternalLink,
+  Eye,
+  FileArchive,
+  FileSpreadsheet,
+  Lock,
+  Play,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+} from 'lucide-react';
+import { getAgencyById, SOURCE_CHANNEL_LABELS } from '../data/agencies';
+import type {
+  CrawlBatchSummary,
+  CrawlRunRequest,
+  FileFormat,
+  GuidelineDocument,
+  SourceChannel,
+} from '../types/guideline';
+import {
+  buildBundleHtml,
+  formatDocumentsCsv,
+  triggerBrowserDownload,
+} from '../utils/search';
+import type { ConnectionMode } from './Header';
+
+interface CollectedFilesViewProps {
+  allDocs: GuidelineDocument[];
+  batchSummary: CrawlBatchSummary;
+  bookmarkedIds: string[];
+  connectionMode?: ConnectionMode;
+  isCrawling?: boolean;
+  onTriggerCrawl?: (request: CrawlRunRequest) => void;
+  onToggleBookmark: (docId: string) => void;
+  onOpenPreview: (docId: string) => void;
+  onDownloadSigned: (doc: GuidelineDocument) => void;
+}
+
+export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
+  allDocs,
+  batchSummary,
+  bookmarkedIds,
+  connectionMode = 'mock',
+  isCrawling = false,
+  onTriggerCrawl,
+  onToggleBookmark,
+  onOpenPreview,
+  onDownloadSigned,
+}) => {
+  const [searchText, setSearchText] = useState('');
+  const [formatFilter, setFormatFilter] = useState<FileFormat | 'all'>('all');
+  const [sourceFilter, setSourceFilter] = useState<SourceChannel | 'all'>('all');
+  const [onlyBookmarked, setOnlyBookmarked] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+
+  const formatCounts = useMemo(() => {
+    return allDocs.reduce(
+      (acc, d) => {
+        acc[d.fileFormat] += 1;
+        return acc;
+      },
+      { hwpx: 0, hwp: 0, pdf: 0 }
+    );
+  }, [allDocs]);
+
+  const pdfConvertedCount = useMemo(
+    () => allDocs.filter((d) => d.pdfConverted).length,
+    [allDocs]
+  );
+
+  const filteredDocs = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    return allDocs.filter((doc) => {
+      if (formatFilter !== 'all' && doc.fileFormat !== formatFilter) return false;
+      if (sourceFilter !== 'all' && doc.sourceChannel !== sourceFilter) return false;
+      if (onlyBookmarked && !bookmarkedIds.includes(doc.id)) return false;
+      if (q) {
+        const agency = getAgencyById(doc.agencyId);
+        const hay = `${doc.fileName} ${doc.title} ${agency.name} ${doc.gcsPath}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [allDocs, searchText, formatFilter, sourceFilter, onlyBookmarked, bookmarkedIds]);
+
+  const allVisibleSelected =
+    filteredDocs.length > 0 &&
+    filteredDocs.every((doc) => selectedIds.includes(doc.id));
+
+  const toggleSelectAll = () => {
+    if (allVisibleSelected) {
+      const visibleSet = new Set(filteredDocs.map((d) => d.id));
+      setSelectedIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+    } else {
+      const merged = new Set([...selectedIds, ...filteredDocs.map((d) => d.id)]);
+      setSelectedIds(Array.from(merged));
+    }
+  };
+
+  const toggleSelectOne = (docId: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(docId) ? prev.filter((id) => id !== docId) : [...prev, docId]
+    );
+  };
+
+  const selectedDocs = useMemo(
+    () => allDocs.filter((d) => selectedIds.includes(d.id)),
+    [allDocs, selectedIds]
+  );
+
+  const handleExportCsv = () => {
+    const target = selectedDocs.length > 0 ? selectedDocs : filteredDocs;
+    if (target.length === 0) return;
+    const csv = formatDocumentsCsv(target);
+    triggerBrowserDownload(
+      csv,
+      `일괄수집_교육지침_목록_${target.length}건.csv`,
+      'text/csv;charset=utf-8;'
+    );
+  };
+
+  const handleDownloadBundle = () => {
+    const target = selectedDocs.length > 0 ? selectedDocs : filteredDocs;
+    if (target.length === 0) return;
+    const html = buildBundleHtml(target);
+    triggerBrowserDownload(
+      html,
+      `일괄수집_교육지침_번들_${target.length}건.html`,
+      'text/html;charset=utf-8;'
+    );
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Pipeline KPI Strip */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+            <span>주간 정기 수집 (Cloud Scheduler)</span>
+            <Clock className="h-4 w-4 text-blue-600" />
+          </div>
+          <div className="mt-2 text-base font-bold text-slate-900">
+            {batchSummary.lastRunAt}
+          </div>
+          <div className="mt-1 text-[11px] text-slate-500">
+            다음 실행: {batchSummary.nextRunAt}
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+            <span>수집 대상 기관 커버리지</span>
+            <Cloud className="h-4 w-4 text-indigo-600" />
+          </div>
+          <div className="mt-2 text-base font-bold text-slate-900">
+            {batchSummary.agenciesCovered} / {batchSummary.totalAgencies} 기관
+          </div>
+          <div className="mt-1 text-[11px] text-slate-500">
+            교육부 + 전국 17개 시도교육청 공개 자료실
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+            <span>문서 포맷 · PDF 변환율</span>
+            <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+          </div>
+          <div className="mt-2 text-base font-bold text-slate-900">
+            {pdfConvertedCount}/{allDocs.length}건 PDF 변환 완료
+          </div>
+          <div className="mt-1 text-[11px] text-slate-500">
+            HWPX {formatCounts.hwpx} · HWP {formatCounts.hwp} · PDF {formatCounts.pdf}
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4 shadow-sm">
+          <div className="flex items-center justify-between text-xs font-semibold text-emerald-800">
+            <span>공개자료 보안 원칙 검증</span>
+            <ShieldCheck className="h-4 w-4 text-emerald-600" />
+          </div>
+          <div className="mt-2 text-base font-bold text-emerald-950">
+            100% 공개 원문 적재
+          </div>
+          <div className="mt-1 text-[11px] text-emerald-800">
+            비공개 내부망(K-에듀파인) 문서 배제 확인
+          </div>
+        </div>
+      </div>
+
+      {/* Live Crawl & Dry-Run Trigger Bar */}
+      {onTriggerCrawl && (
+        <div className="flex flex-col gap-3 rounded-2xl border border-blue-200 bg-blue-50/60 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+          <div className="text-xs text-slate-700">
+            <div className="font-bold text-[#1B365D]">
+              실시간 공개 자료실 수집 파이프라인 제어
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-600">
+              {connectionMode === 'api_live'
+                ? '18개 교육청 허용 도메인 보안 점검(Dry-Run) 또는 대표 기관(교육부·서울·부산·경남) 최신 공개 첨부파일을 즉시 수집합니다.'
+                : 'FastAPI 백엔드와 연결되면 실시간 공개 자료실 수집 및 보안 점검을 여기서 바로 실행할 수 있습니다.'}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={connectionMode !== 'api_live' || isCrawling}
+              onClick={() => onTriggerCrawl({ dryRun: true })}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+              <span>공개 URL 보안 점검 (Dry-Run)</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={connectionMode !== 'api_live' || isCrawling}
+              onClick={() =>
+                onTriggerCrawl({
+                  dryRun: false,
+                  agencyIds: ['moe', 'seoul', 'busan', 'gyeongnam'],
+                  maxDocsPerAgency: 1,
+                  includeOpenGoKr: false,
+                })
+              }
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#1B365D] px-3.5 py-2 text-xs font-semibold text-white shadow-xs hover:bg-[#24477a] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isCrawling ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Play className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {isCrawling
+                  ? '수집 파이프라인 실행 중...'
+                  : '시범 실시간 수집 (교육부·서울·부산·경남)'}
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Filter & Batch Action Bar */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-1 flex-wrap items-center gap-2">
+            <div className="relative min-w-[220px] flex-1 sm:max-w-xs">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={searchText}
+                onChange={(e) => setSearchText(e.target.value)}
+                placeholder="파일명, 기관명, GCS 경로 필터..."
+                className="w-full rounded-xl border border-slate-300 bg-slate-50 py-2 pl-9 pr-3 text-xs text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
+              />
+            </div>
+
+            <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1">
+              {(['all', 'hwpx', 'hwp', 'pdf'] as const).map((fmt) => (
+                <button
+                  key={fmt}
+                  type="button"
+                  onClick={() => setFormatFilter(fmt)}
+                  className={`rounded-lg px-2.5 py-1 text-xs font-semibold uppercase transition-colors ${
+                    formatFilter === fmt
+                      ? 'bg-white text-[#1B365D] shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {fmt === 'all' ? '전체 포맷' : `.${fmt}`}
+                </button>
+              ))}
+            </div>
+
+            <select
+              value={sourceFilter}
+              onChange={(e) =>
+                setSourceFilter(e.target.value as SourceChannel | 'all')
+              }
+              aria-label="수집 출처 필터"
+              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700"
+            >
+              <option value="all">모든 공개 출처</option>
+              <option value="agency_portal">기관 공개자료실</option>
+              <option value="open_go_kr_full">open.go.kr 원문</option>
+              <option value="open_go_kr_partial">open.go.kr 부분공개</option>
+            </select>
+
+            <button
+              type="button"
+              onClick={() => setOnlyBookmarked((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
+                onlyBookmarked
+                  ? 'border-amber-300 bg-amber-50 text-amber-800'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Bookmark className="h-3.5 w-3.5" />
+              <span>저장된 파일만 ({bookmarkedIds.length})</span>
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs text-slate-500">
+              {selectedIds.length > 0
+                ? `${selectedIds.length}건 선택됨`
+                : `표시 ${filteredDocs.length}건`}
+            </span>
+            <button
+              type="button"
+              onClick={handleExportCsv}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" />
+              <span>
+                {selectedIds.length > 0 ? '선택 목록 CSV' : '전체 목록 CSV'}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadBundle}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#1B365D] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#24477a]"
+            >
+              <FileArchive className="h-3.5 w-3.5" />
+              <span>
+                {selectedIds.length > 0
+                  ? '선택 문서 일괄 번들(.html)'
+                  : '표시 문서 번들(.html)'}
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Desktop Table View */}
+      <div className="hidden md:block overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm">
+        <table className="w-full text-left text-xs">
+          <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+            <tr>
+              <th className="w-10 px-4 py-3">
+                <input
+                  type="checkbox"
+                  checked={allVisibleSelected}
+                  onChange={toggleSelectAll}
+                  aria-label="전체 선택"
+                  className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                />
+              </th>
+              <th className="px-3 py-3 font-bold">기관 · 연도</th>
+              <th className="px-3 py-3 font-bold">파일명 및 GCS 경로</th>
+              <th className="px-3 py-3 font-bold">포맷 · 변환</th>
+              <th className="px-3 py-3 font-bold">수집 출처</th>
+              <th className="px-4 py-3 font-bold text-right">열람 · 다운로드</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {filteredDocs.map((doc) => {
+              const agency = getAgencyById(doc.agencyId);
+              const isSelected = selectedIds.includes(doc.id);
+              const isBookmarked = bookmarkedIds.includes(doc.id);
+              const sourceInfo = SOURCE_CHANNEL_LABELS[doc.sourceChannel];
+              return (
+                <tr
+                  key={doc.id}
+                  className={`hover:bg-slate-50/80 ${
+                    isSelected ? 'bg-blue-50/40' : ''
+                  }`}
+                >
+                  <td className="px-4 py-3 align-top">
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      onChange={() => toggleSelectOne(doc.id)}
+                      aria-label={`${doc.fileName} 선택`}
+                      className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600"
+                    />
+                  </td>
+                  <td className="px-3 py-3 align-top whitespace-nowrap">
+                    <div className="font-bold text-slate-900">
+                      {agency.shortName}
+                    </div>
+                    <div className="mt-1 flex items-center gap-1">
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-700">
+                        {doc.year}
+                      </span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                          doc.status === 'active'
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : doc.status === 'upcoming'
+                              ? 'bg-sky-50 text-sky-700'
+                              : 'bg-rose-50 text-rose-700'
+                        }`}
+                      >
+                        {doc.status === 'active'
+                          ? '현행'
+                          : doc.status === 'upcoming'
+                            ? '예정'
+                            : '폐지'}
+                      </span>
+                    </div>
+                  </td>
+                  <td className="px-3 py-3 align-top max-w-md">
+                    <button
+                      type="button"
+                      onClick={() => onOpenPreview(doc.id)}
+                      className="text-left font-semibold text-slate-900 hover:text-blue-700"
+                    >
+                      {doc.fileName}
+                    </button>
+                    <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500">
+                      {doc.gcsPath}
+                    </div>
+                    <div className="mt-1 text-[11px] text-slate-500">
+                      수집: {doc.collectedAt} · SHA-256:{' '}
+                      <code className="font-mono">{doc.sha256Short}</code>
+                    </div>
+                  </td>
+                  <td className="px-3 py-3 align-top whitespace-nowrap">
+                    <span className="inline-block rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[11px] font-bold uppercase text-indigo-700">
+                      .{doc.fileFormat}
+                    </span>
+                    <div className="mt-1 text-[11px] text-slate-600">
+                      {(doc.fileSizeKB / 1024).toFixed(1)} MB · {doc.pageCount}p
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-emerald-700 font-medium">
+                      {doc.pdfConverted ? '✓ PDF 변환본 보유' : '미변환'}
+                    </div>
+                  </td>
+                  <td className="px-3 py-3 align-top">
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                        doc.sourceChannel === 'open_go_kr_partial'
+                          ? 'border-amber-200 bg-amber-50 text-amber-800'
+                          : 'border-slate-200 bg-slate-50 text-slate-700'
+                      }`}
+                    >
+                      {doc.sourceChannel === 'open_go_kr_partial' && (
+                        <Lock className="h-3 w-3 text-amber-600" />
+                      )}
+                      {sourceInfo.badgeText}
+                    </span>
+                  </td>
+                  <td className="px-4 py-3 align-top text-right whitespace-nowrap">
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onToggleBookmark(doc.id)}
+                        aria-label="북마크 토글"
+                        className={`rounded-lg border p-1.5 ${
+                          isBookmarked
+                            ? 'border-amber-300 bg-amber-50 text-amber-700'
+                            : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-100'
+                        }`}
+                      >
+                        {isBookmarked ? (
+                          <BookmarkCheck className="h-3.5 w-3.5" />
+                        ) : (
+                          <Bookmark className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenPreview(doc.id)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-semibold text-slate-700 hover:bg-slate-100"
+                      >
+                        <Eye className="h-3.5 w-3.5" />
+                        <span>미리보기</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDownloadSigned(doc)}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#1B365D] px-2.5 py-1.5 font-semibold text-white hover:bg-[#24477a]"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>GCS</span>
+                      </button>
+                      <a
+                        href={doc.sourceUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="rounded-lg border border-slate-200 bg-slate-50 p-1.5 text-slate-600 hover:bg-slate-100"
+                        aria-label="원문 링크 열기"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Mobile Card List View */}
+      <div className="space-y-3 md:hidden">
+        {filteredDocs.map((doc) => {
+          const agency = getAgencyById(doc.agencyId);
+          const isSelected = selectedIds.includes(doc.id);
+          return (
+            <div
+              key={doc.id}
+              className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
+            >
+              <div className="flex items-start gap-2.5">
+                <input
+                  type="checkbox"
+                  checked={isSelected}
+                  onChange={() => toggleSelectOne(doc.id)}
+                  aria-label={`${doc.fileName} 선택`}
+                  className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-600"
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="font-bold text-[#1B365D]">
+                      {agency.shortName}
+                    </span>
+                    <span className="text-slate-400">·</span>
+                    <span>{doc.year}</span>
+                    <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-bold uppercase text-indigo-700">
+                      .{doc.fileFormat}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-sm font-bold text-slate-900 break-all">
+                    {doc.fileName}
+                  </div>
+                  <div className="mt-1 truncate font-mono text-[11px] text-slate-500">
+                    {doc.gcsPath}
+                  </div>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onOpenPreview(doc.id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-semibold text-slate-700"
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                      미리보기
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDownloadSigned(doc)}
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#1B365D] px-2.5 py-1.5 text-xs font-semibold text-white"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      GCS 다운로드
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,1102 @@
+import { getAgencyById } from '../../web/src/data/agencies';
+import type {
+  CrawlRunRequest,
+  CrawlRunResponse,
+  DocumentSection,
+  FileFormat,
+  GuidelineCategory,
+  GuidelineDocument,
+  SourceChannel,
+} from '../../web/src/types/guideline';
+import { AGENCIES_WITH_BOARDS } from './data/agencyBoards';
+import {
+  applyLifecycleSuperseding,
+  loadAllGuidelines,
+  saveBatchSummary,
+  upsertGuideline,
+} from './repository';
+import { assertPublicUrl, SecurityPolicyError, sha256HexShort } from './security';
+
+const CRAWLER_USER_AGENT = 'Mozilla/5.0 (compatible; EduGuidePublicCrawler/1.0)';
+const SUPPORTED_EXTENSIONS = ['.hwpx', '.hwp', '.pdf'] as const;
+const POST_DETAIL_PATTERNS = [
+  'selectnttinfo',
+  'bbsview',
+  'boardview',
+  'view.do',
+  'subview.do',
+  'bd_selectbbs.do',
+  'view.jbe',
+  'view.jje',
+  'viewrenew.do',
+  'nttsn=',
+  'boardseq=',
+  'nttid=',
+  'articleno=',
+];
+const ATTACHMENT_ENDPOINT_PATTERNS = [
+  'filedown',
+  'download.do',
+  'atchfile',
+  'getfile',
+  'filedownload',
+];
+const GENERIC_LINK_LABELS = new Set([
+  '다운로드',
+  '첨부파일',
+  '파일받기',
+  '내려받기',
+  'download',
+  '첨부',
+]);
+
+const CATEGORY_KEYWORD_RULES: Array<[GuidelineCategory, string[]]> = [
+  ['학교회계·예산', ['학교회계', '예산', '이월금', '불용액', '결산', '추경', '세입', '세출', '목적사업비', '계약']],
+  ['학원·교습소', ['학원', '교습소', '교습비', '개인과외', '교습시간', '학원법']],
+  ['인사·복무', ['인사', '복무', '교원', '공무원', '휴직', '연가', '병가', '채용', '근무성적', '승진', '전보']],
+  ['시설·안전', ['안전', '현장체험학습', '수학여행', '시설', '소방', '내진', '급식', '보건', '석면', '재난']],
+  ['감사·청렴', ['감사', '청렴', '징계', '부패', '공직자', '행동강령', '갑질', '신고']],
+  ['정보공개·민원', ['정보공개', '민원', '회의록', '공시', '개인정보', '국민신문고']],
+  ['학사·교육과정', ['학사', '교육과정', '수업', '성적', '출결', '학교폭력', '방과후', '돌봄', '입학']],
+];
+
+export interface DiscoveredGuidelineFile {
+  agencyId: string;
+  boardUrl: string;
+  boardName: string;
+  title: string;
+  fileUrl: string;
+  fileFormat: FileFormat | 'unknown';
+  fileName: string;
+  sourceChannel: SourceChannel;
+  year: number;
+  effectiveDate: string;
+}
+
+interface ParsedAnchor {
+  attrs: Record<string, string>;
+  text: string;
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&nbsp;/gi, ' ');
+}
+
+function stripTags(html: string): string {
+  return decodeHtmlEntities(html.replace(/<[^>]+>/g, ' '))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseAnchors(html: string): ParsedAnchor[] {
+  const anchors: ParsedAnchor[] = [];
+  const anchorRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = anchorRe.exec(html)) !== null) {
+    const attrRaw = match[1] ?? '';
+    const innerHtml = match[2] ?? '';
+    const attrs: Record<string, string> = {};
+    const attrRe = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
+    let aMatch: RegExpExecArray | null;
+    while ((aMatch = attrRe.exec(attrRaw)) !== null) {
+      const key = aMatch[1].toLowerCase();
+      const val = decodeHtmlEntities(aMatch[2] ?? aMatch[3] ?? aMatch[4] ?? '');
+      attrs[key] = val;
+    }
+    anchors.push({ attrs, text: stripTags(innerHtml) });
+  }
+  return anchors;
+}
+
+export function inferFileFormat(
+  urlOrName: string,
+  contentDisposition = ''
+): FileFormat | null {
+  const candidates = [contentDisposition.toLowerCase(), urlOrName.toLowerCase()];
+  for (const item of candidates) {
+    for (const ext of SUPPORTED_EXTENSIONS) {
+      if (item.includes(ext)) {
+        return ext.slice(1) as FileFormat;
+      }
+    }
+  }
+  return null;
+}
+
+export function parseContentDispositionFilename(headerVal: string): string | null {
+  if (!headerVal) return null;
+
+  const rfc5987 = headerVal.match(/filename\*\s*=\s*[^']*'[^']*'\s*([^;]+)/i);
+  if (rfc5987 && rfc5987[1]) {
+    const raw = rfc5987[1].trim().replace(/^["']|["']$/g, '').replace(/;+$/, '');
+    try {
+      const decoded = decodeURIComponent(raw.replace(/\+/g, ' '));
+      const base = decoded.split(/[\\/]/).pop()?.trim().replace(/;+$/, '') ?? '';
+      if (base) return base;
+    } catch {
+      if (raw) return raw;
+    }
+  }
+
+  const stdMatch = headerVal.match(/filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)/i);
+  if (stdMatch) {
+    const raw = (stdMatch[1] ?? stdMatch[2] ?? '').trim().replace(/;+$/, '');
+    try {
+      const decoded = decodeURIComponent(raw.replace(/\+/g, ' '));
+      const base = decoded.split(/[\\/]/).pop()?.trim().replace(/;+$/, '') ?? '';
+      if (base) return base;
+    } catch {
+      const base = raw.split(/[\\/]/).pop()?.trim().replace(/;+$/, '') ?? '';
+      if (base) return base;
+    }
+  }
+
+  return null;
+}
+
+export function extractYearAndEffectiveDate(
+  title: string,
+  text = ''
+): { year: number; effectiveDate: string } {
+  const sample = `${title}\n${text.slice(0, 2000)}`;
+  const fullDateMatch = sample.match(
+    /(202\d)\s*[.\-/년]\s*(\d{1,2})\s*[.\-/월]\s*(\d{1,2})/
+  );
+  if (fullDateMatch) {
+    const year = Number(fullDateMatch[1]);
+    const month = Number(fullDateMatch[2]);
+    const day = Number(fullDateMatch[3]);
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return {
+        year,
+        effectiveDate: `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+      };
+    }
+  }
+
+  const yearMatch = title.match(/(202\d)/) ?? sample.match(/(202\d)/);
+  if (yearMatch) {
+    const year = Number(yearMatch[1]);
+    return { year, effectiveDate: `${year}-03-01` };
+  }
+
+  const kstYear = Number(
+    new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Seoul',
+      year: 'numeric',
+    }).format(new Date())
+  );
+  const safeYear = Number.isFinite(kstYear) ? kstYear : 2026;
+  return { year: safeYear, effectiveDate: `${safeYear}-03-01` };
+}
+
+export function classifyCategory(title: string, text = ''): GuidelineCategory {
+  const titleLower = title.toLowerCase();
+  const bodyLower = text.slice(0, 3000).toLowerCase();
+  let bestCat: GuidelineCategory = '학사·교육과정';
+  let bestScore = 0;
+
+  for (const [category, keywords] of CATEGORY_KEYWORD_RULES) {
+    let score = 0;
+    for (const kw of keywords) {
+      if (titleLower.includes(kw)) score += 3;
+      else if (bodyLower.includes(kw)) score += 1;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestCat = category;
+    }
+  }
+
+  return bestCat;
+}
+
+export function extractLinksFromHtml(
+  html: string,
+  baseUrl: string,
+  agencyId: string,
+  boardName: string,
+  limit = 5
+): DiscoveredGuidelineFile[] {
+  const discovered: DiscoveredGuidelineFile[] = [];
+  const seen = new Set<string>();
+
+  for (const anchor of parseAnchors(html)) {
+    const href = (anchor.attrs.href ?? '').trim();
+    if (!href || href.startsWith('#') || href.startsWith('javascript:')) continue;
+
+    let absUrl: string;
+    try {
+      absUrl = new URL(href, baseUrl).toString();
+    } catch {
+      continue;
+    }
+
+    const fmt = inferFileFormat(absUrl) ?? inferFileFormat(anchor.text);
+    if (!fmt) continue;
+
+    let safeUrl: string;
+    try {
+      safeUrl = assertPublicUrl(absUrl);
+    } catch {
+      continue;
+    }
+
+    if (seen.has(safeUrl)) continue;
+    seen.add(safeUrl);
+
+    const parsedPath = new URL(safeUrl).pathname;
+    let fileName = parsedPath.split('/').pop() || `${agencyId}_guideline.${fmt}`;
+    if (!SUPPORTED_EXTENSIONS.some((ext) => fileName.toLowerCase().endsWith(ext))) {
+      fileName = `${fileName}.${fmt}`;
+    }
+
+    const docTitle = anchor.text || fileName;
+    const { year, effectiveDate } = extractYearAndEffectiveDate(docTitle);
+
+    discovered.push({
+      agencyId,
+      boardUrl: baseUrl,
+      boardName,
+      title: docTitle,
+      fileUrl: safeUrl,
+      fileFormat: fmt,
+      fileName,
+      sourceChannel: 'agency_portal',
+      year,
+      effectiveDate,
+    });
+    if (discovered.length >= limit) break;
+  }
+
+  return discovered;
+}
+
+export function extractPostLinksFromHtml(
+  html: string,
+  baseUrl: string,
+  limit = 10
+): Array<{ url: string; title: string }> {
+  const posts: Array<{ url: string; title: string }> = [];
+  const seen = new Set<string>();
+  const parsedBase = new URL(baseUrl);
+
+  for (const anchor of parseAnchors(html)) {
+    const href = (anchor.attrs.href ?? '').trim();
+    const onclick = (anchor.attrs.onclick ?? '').trim();
+    const title = anchor.text;
+    let candidateUrl: string | null = null;
+
+    const goViewMatch = `${onclick} ${href}`.match(
+      /goView\(\s*['"]?(\d+)['"]?\s*,\s*['"]?(\d+)['"]?/
+    );
+    if (goViewMatch) {
+      const boardId = goViewMatch[1];
+      const boardSeq = goViewMatch[2];
+      const basePath = parsedBase.pathname || '/boardCnts/list.do';
+      const detailPath = /listrenew\.do/i.test(basePath)
+        ? basePath.replace(/listrenew\.do/i, 'viewRenew.do')
+        : /list\.do/i.test(basePath)
+          ? basePath.replace(/list\.do/i, 'view.do')
+          : '/boardCnts/viewRenew.do';
+
+      const params = new URLSearchParams({
+        boardID: boardId,
+        boardSeq,
+        lev: '0',
+        statusYN: 'W',
+      });
+      const sVal = parsedBase.searchParams.get('s');
+      const mVal = parsedBase.searchParams.get('m');
+      if (sVal) params.set('s', sVal);
+      if (mVal) params.set('m', mVal);
+      params.set('opType', 'N');
+      candidateUrl = new URL(`${detailPath}?${params.toString()}`, baseUrl).toString();
+    } else if (
+      baseUrl.toLowerCase().includes('selectnttlist.do') &&
+      anchor.attrs['data-id']
+    ) {
+      if (!title) continue;
+      const nttSn = anchor.attrs['data-id'].trim();
+      if (nttSn) {
+        const infoBase = baseUrl.replace(/selectnttlist\.do/i, 'selectNttInfo.do');
+        const sep = infoBase.includes('?') ? '&' : '?';
+        candidateUrl = `${infoBase}${sep}nttSn=${encodeURIComponent(nttSn)}`;
+      }
+    } else if (href && !href.startsWith('#') && !href.startsWith('javascript:')) {
+      try {
+        const absUrl = new URL(href, baseUrl).toString();
+        const lower = absUrl.toLowerCase();
+        if (!inferFileFormat(absUrl)) {
+          const hasDataAttr =
+            'data-ntt' in anchor.attrs ||
+            'data-ntt-id' in anchor.attrs ||
+            'data-seq' in anchor.attrs;
+          if (
+            hasDataAttr ||
+            POST_DETAIL_PATTERNS.some((pat) => lower.includes(pat))
+          ) {
+            candidateUrl = absUrl;
+          }
+        }
+      } catch {
+        // Ignore malformed relative href
+      }
+    }
+
+    if (!candidateUrl) continue;
+
+    let safeUrl: string;
+    try {
+      safeUrl = assertPublicUrl(candidateUrl);
+    } catch {
+      continue;
+    }
+
+    if (seen.has(safeUrl)) continue;
+    seen.add(safeUrl);
+    posts.push({ url: safeUrl, title });
+    if (posts.length >= limit) break;
+  }
+
+  return posts;
+}
+
+export function extractAttachmentLinksFromDetailHtml(
+  html: string,
+  baseUrl: string,
+  agencyId: string,
+  boardName: string,
+  postTitle = '',
+  limit = 5
+): DiscoveredGuidelineFile[] {
+  const discovered: DiscoveredGuidelineFile[] = [];
+  const seen = new Set<string>();
+
+  for (const anchor of parseAnchors(html)) {
+    const href = (anchor.attrs.href ?? '').trim();
+    if (!href || href.startsWith('#') || href.startsWith('javascript:')) continue;
+
+    let absUrl: string;
+    try {
+      absUrl = new URL(href, baseUrl).toString();
+    } catch {
+      continue;
+    }
+
+    const lower = absUrl.toLowerCase();
+    const fmt = inferFileFormat(absUrl) ?? inferFileFormat(anchor.text);
+    const isAttachmentEndpoint = ATTACHMENT_ENDPOINT_PATTERNS.some((pat) =>
+      lower.includes(pat)
+    );
+    if (!fmt && !isAttachmentEndpoint) continue;
+
+    let safeUrl: string;
+    try {
+      safeUrl = assertPublicUrl(absUrl);
+    } catch {
+      continue;
+    }
+    if (seen.has(safeUrl)) continue;
+    seen.add(safeUrl);
+
+    const rawName = new URL(safeUrl).pathname.split('/').pop() ?? '';
+    let fileName: string;
+    if (fmt && anchor.text && inferFileFormat(anchor.text)) {
+      fileName = anchor.text;
+    } else if (
+      rawName &&
+      SUPPORTED_EXTENSIONS.some((ext) => rawName.toLowerCase().endsWith(ext))
+    ) {
+      fileName = rawName;
+    } else if (fmt) {
+      fileName = `${rawName || `${agencyId}_guideline`}.${fmt}`;
+    } else {
+      fileName = rawName || `${agencyId}_attachment`;
+    }
+
+    const cleanText = GENERIC_LINK_LABELS.has(anchor.text.toLowerCase())
+      ? ''
+      : anchor.text;
+    const docTitle = postTitle.trim() || cleanText || fileName;
+    const { year, effectiveDate } = extractYearAndEffectiveDate(docTitle, fileName);
+
+    discovered.push({
+      agencyId,
+      boardUrl: baseUrl,
+      boardName,
+      title: docTitle,
+      fileUrl: safeUrl,
+      fileFormat: fmt ?? 'unknown',
+      fileName,
+      sourceChannel: 'agency_portal',
+      year,
+      effectiveDate,
+    });
+    if (discovered.length >= limit) return discovered;
+  }
+
+  const raonkRe =
+    /RAONKUPLOAD\.AddUploadedFile\(\s*'[^']*'\s*,\s*'([^']+)'\s*,\s*'([^']+)'/g;
+  let rMatch: RegExpExecArray | null;
+  while ((rMatch = raonkRe.exec(html)) !== null) {
+    const origFilename = (rMatch[1] ?? '').trim();
+    const uploadPath = (rMatch[2] ?? '').trim();
+    const fmt = inferFileFormat(origFilename) ?? inferFileFormat(uploadPath);
+    if (!fmt) continue;
+
+    let absUrl: string;
+    try {
+      absUrl = new URL(uploadPath, baseUrl).toString();
+    } catch {
+      continue;
+    }
+
+    let safeUrl: string;
+    try {
+      safeUrl = assertPublicUrl(absUrl);
+    } catch {
+      continue;
+    }
+    if (seen.has(safeUrl)) continue;
+    seen.add(safeUrl);
+
+    const cleanName =
+      origFilename.split(/[\\/]/).pop()?.trim() || `${agencyId}_guideline.${fmt}`;
+    const docTitle = postTitle.trim() || cleanName.replace(/\.[^.]+$/, '');
+    const { year, effectiveDate } = extractYearAndEffectiveDate(docTitle, cleanName);
+
+    discovered.push({
+      agencyId,
+      boardUrl: baseUrl,
+      boardName,
+      title: docTitle,
+      fileUrl: safeUrl,
+      fileFormat: fmt,
+      fileName: cleanName,
+      sourceChannel: 'agency_portal',
+      year,
+      effectiveDate,
+    });
+    if (discovered.length >= limit) break;
+  }
+
+  return discovered;
+}
+
+export function detectFormatFromHeaderBytes(
+  prefixBytes: Uint8Array,
+  fallback: FileFormat | 'unknown' | '' = ''
+): FileFormat | null {
+  if (
+    prefixBytes.length >= 5 &&
+    prefixBytes[0] === 0x25 &&
+    prefixBytes[1] === 0x50 &&
+    prefixBytes[2] === 0x44 &&
+    prefixBytes[3] === 0x46 &&
+    prefixBytes[4] === 0x2d
+  ) {
+    return 'pdf';
+  }
+  if (
+    prefixBytes.length >= 8 &&
+    prefixBytes[0] === 0xd0 &&
+    prefixBytes[1] === 0xcf &&
+    prefixBytes[2] === 0x11 &&
+    prefixBytes[3] === 0xe0 &&
+    prefixBytes[4] === 0xa1 &&
+    prefixBytes[5] === 0xb1 &&
+    prefixBytes[6] === 0x1a &&
+    prefixBytes[7] === 0xe1
+  ) {
+    return 'hwp';
+  }
+  if (
+    prefixBytes.length >= 4 &&
+    prefixBytes[0] === 0x50 &&
+    prefixBytes[1] === 0x4b &&
+    prefixBytes[2] === 0x03 &&
+    prefixBytes[3] === 0x04
+  ) {
+    return 'hwpx';
+  }
+  if (fallback === 'hwpx' || fallback === 'hwp' || fallback === 'pdf') {
+    return fallback;
+  }
+  return null;
+}
+
+async function probeRemoteAttachmentMeta(
+  item: DiscoveredGuidelineFile
+): Promise<{
+  fileName: string;
+  fileFormat: FileFormat | null;
+  fileSizeKB: number;
+  shaShort: string;
+}> {
+  const safeUrl = assertPublicUrl(item.fileUrl);
+  let cd = '';
+  let contentLength = 0;
+  let contentType = '';
+  let prefixBytes = new Uint8Array(0);
+  let finalUrl = safeUrl;
+
+  try {
+    const headResp = await fetch(safeUrl, {
+      method: 'HEAD',
+      redirect: 'follow',
+      headers: { 'User-Agent': CRAWLER_USER_AGENT },
+    });
+    if (headResp.ok) {
+      assertPublicUrl(headResp.url || safeUrl);
+      finalUrl = headResp.url || safeUrl;
+      cd = headResp.headers.get('content-disposition') ?? '';
+      contentType = headResp.headers.get('content-type') ?? '';
+      contentLength = Number(headResp.headers.get('content-length') ?? '0') || 0;
+    }
+  } catch {
+    // Fall through to ranged/aborted GET probe
+  }
+
+  let detectedName = parseContentDispositionFilename(cd) ?? item.fileName;
+  let detectedFmt: FileFormat | null =
+    inferFileFormat(detectedName, cd) ??
+    (contentType.includes('pdf')
+      ? 'pdf'
+      : item.fileFormat === 'unknown'
+        ? null
+        : item.fileFormat);
+
+  if (!detectedFmt || !cd) {
+    const controller = new AbortController();
+    try {
+      const getResp = await fetch(safeUrl, {
+        method: 'GET',
+        redirect: 'follow',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': CRAWLER_USER_AGENT,
+          Range: 'bytes=0-2047',
+        },
+      });
+      if (getResp.ok) {
+        assertPublicUrl(getResp.url || safeUrl);
+        finalUrl = getResp.url || safeUrl;
+        cd = getResp.headers.get('content-disposition') ?? cd;
+        contentType = getResp.headers.get('content-type') ?? contentType;
+        contentLength =
+          Number(getResp.headers.get('content-length') ?? '0') || contentLength;
+
+        if (getResp.body) {
+          const reader = getResp.body.getReader();
+          const { value } = await reader.read();
+          if (value) prefixBytes = value.slice(0, 16);
+          await reader.cancel();
+        }
+      }
+    } catch {
+      // Ignore abort/probe failure and rely on metadata fallback
+    } finally {
+      controller.abort();
+    }
+
+    detectedName = parseContentDispositionFilename(cd) ?? item.fileName;
+    detectedFmt =
+      detectFormatFromHeaderBytes(
+        prefixBytes,
+        inferFileFormat(detectedName, cd) ??
+          (contentType.includes('pdf')
+            ? 'pdf'
+            : item.fileFormat === 'unknown'
+              ? ''
+              : item.fileFormat)
+      ) ??
+      inferFileFormat(detectedName, cd) ??
+      (item.fileFormat === 'unknown' ? null : item.fileFormat);
+  }
+
+  const normalizedName =
+    detectedFmt && !SUPPORTED_EXTENSIONS.some((ext) => detectedName.toLowerCase().endsWith(ext))
+      ? `${detectedName.replace(/\.+$/, '')}.${detectedFmt}`
+      : detectedName;
+
+  const shaShort = await sha256HexShort(
+    `${finalUrl}|${normalizedName}|${contentLength}`,
+    8
+  );
+
+  return {
+    fileName: normalizedName,
+    fileFormat: detectedFmt,
+    fileSizeKB: contentLength > 0 ? Math.max(1, Math.round(contentLength / 1024)) : 512,
+    shaShort,
+  };
+}
+
+export interface OpenGoKrItemMeta {
+  title: string;
+  institutionName: string;
+  agencyId: string;
+  disclosureType: 'open_go_kr_full' | 'open_go_kr_partial';
+  sourceUrl: string;
+  attachmentUrl: string;
+  fileName: string;
+  publishedDate: string;
+}
+
+function mapInstitutionToAgency(instName: string): string {
+  const mapping: Array<[string, string]> = [
+    ['교육부', 'moe'],
+    ['서울', 'seoul'],
+    ['부산', 'busan'],
+    ['대구', 'daegu'],
+    ['인천', 'incheon'],
+    ['광주', 'gwangju'],
+    ['대전', 'daejeon'],
+    ['울산', 'ulsan'],
+    ['세종', 'sejong'],
+    ['경기', 'gyeonggi'],
+    ['강원', 'gangwon'],
+    ['충북', 'chungbuk'],
+    ['충청북', 'chungbuk'],
+    ['충남', 'chungnam'],
+    ['충청남', 'chungnam'],
+    ['전북', 'jeonbuk'],
+    ['전남', 'jeonnam'],
+    ['전라남', 'jeonnam'],
+    ['경북', 'gyeongbuk'],
+    ['경상북', 'gyeongbuk'],
+    ['경남', 'gyeongnam'],
+    ['경상남', 'gyeongnam'],
+    ['제주', 'jeju'],
+  ];
+  for (const [key, id] of mapping) {
+    if (instName.includes(key)) return id;
+  }
+  return 'moe';
+}
+
+function readXmlTag(block: string, tagName: string): string {
+  const match = block.match(
+    new RegExp(`<${tagName}[^>]*>([\\s\\S]*?)</${tagName}>`, 'i')
+  );
+  return match ? decodeHtmlEntities(match[1]).trim() : '';
+}
+
+export function parseOpenGoKrXml(xmlText: string): OpenGoKrItemMeta[] {
+  const items: OpenGoKrItemMeta[] = [];
+  const itemRe = /<item>([\s\S]*?)<\/item>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = itemRe.exec(xmlText)) !== null) {
+    const block = match[1] ?? '';
+    const title = readXmlTag(block, 'infoSj') || readXmlTag(block, 'sj');
+    if (!title) continue;
+
+    const instName = readXmlTag(block, 'insttNm') || '교육부';
+    const othbc = readXmlTag(block, 'othbcSeNm') || '공개';
+    const sourceUrl =
+      readXmlTag(block, 'infoUrl') ||
+      'https://www.open.go.kr/othicInfo/infoList/orginlInfoList.do';
+    const attachUrl = readXmlTag(block, 'atchFileUrl');
+    const fileName = readXmlTag(block, 'atchFileNm') || `${title.slice(0, 30)}.pdf`;
+    const pubDate = readXmlTag(block, 'prodDe') || '2026-01-01';
+
+    try {
+      const safeSource = assertPublicUrl(sourceUrl);
+      const safeAttach = attachUrl ? assertPublicUrl(attachUrl) : '';
+      items.push({
+        title,
+        institutionName: instName,
+        agencyId: mapInstitutionToAgency(instName),
+        disclosureType: othbc.includes('부분') ? 'open_go_kr_partial' : 'open_go_kr_full',
+        sourceUrl: safeSource,
+        attachmentUrl: safeAttach,
+        fileName,
+        publishedDate: pubDate,
+      });
+    } catch {
+      continue;
+    }
+  }
+  return items;
+}
+
+function formatKstTimestamp(date: Date): string {
+  const parts = new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'Asia/Seoul',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  })
+    .format(date)
+    .replace(' ', ' ');
+  return parts;
+}
+
+export async function runCrawlPipeline(
+  db: D1Database,
+  env: Env,
+  request: CrawlRunRequest = {}
+): Promise<CrawlRunResponse> {
+  const started = new Date();
+  const kstStr = formatKstTimestamp(started);
+  const batchId = `batch-${kstStr.slice(0, 10)}-${kstStr.slice(11).replace(/:/g, '')}`;
+  const dryRun = request.dryRun ?? true;
+  const maxDocsPerAgency = Math.min(20, Math.max(1, request.maxDocsPerAgency ?? 2));
+  const includeOpenGoKr = request.includeOpenGoKr ?? true;
+
+  const targetAgencies =
+    request.agencyIds && request.agencyIds.length > 0
+      ? AGENCIES_WITH_BOARDS.filter((a) => request.agencyIds!.includes(a.id))
+      : dryRun
+        ? AGENCIES_WITH_BOARDS
+        : AGENCIES_WITH_BOARDS.slice(0, 6);
+
+  const blockedUrls: string[] = [];
+  const errors: string[] = [];
+
+  if (dryRun) {
+    let discoveredCount = 0;
+    for (const agency of targetAgencies) {
+      for (const boardUrl of agency.boardUrls) {
+        try {
+          assertPublicUrl(boardUrl);
+          discoveredCount += 1;
+        } catch (err) {
+          blockedUrls.push(
+            `${boardUrl} (${err instanceof Error ? err.message : String(err)})`
+          );
+        }
+      }
+    }
+
+    const finished = new Date();
+    const nextDate = new Date(finished.getTime() + 7 * 24 * 60 * 60 * 1000);
+    await saveBatchSummary(db, {
+      batchId,
+      scheduledCron: '매주 월요일 03:00 (KST) · Cloudflare Cron Trigger',
+      lastRunAt: `${formatKstTimestamp(finished).slice(0, 16)} KST`,
+      nextRunAt: `${formatKstTimestamp(nextDate).slice(0, 10)} 03:00 KST`,
+      agenciesCovered: targetAgencies.length,
+      totalAgencies: AGENCIES_WITH_BOARDS.length,
+      publicOnlyVerified: blockedUrls.length === 0,
+      gcsBucket: 'd1://eduguide-db (Workers Streaming Proxy)',
+      firestoreCollection: 'D1:guidelines',
+    });
+
+    return {
+      batchId,
+      dryRun: true,
+      startedAt: started.toISOString(),
+      finishedAt: finished.toISOString(),
+      agenciesProcessed: targetAgencies.length,
+      documentsDiscovered: discoveredCount,
+      documentsIngested: 0,
+      documentsSkippedDuplicate: 0,
+      blockedUrls,
+      errors,
+    };
+  }
+
+  const existingDocs = await loadAllGuidelines(db);
+  const existingHashes = new Set(existingDocs.map((d) => d.sha256Short));
+  const existingSourceUrls = new Set(existingDocs.map((d) => d.sourceUrl));
+
+  const discoveredItems: DiscoveredGuidelineFile[] = [];
+
+  for (const agency of targetAgencies) {
+    const agencyItems: DiscoveredGuidelineFile[] = [];
+    const seenUrls = new Set<string>();
+
+    for (const boardUrl of agency.boardUrls) {
+      let safeBoard: string;
+      try {
+        safeBoard = assertPublicUrl(boardUrl);
+      } catch (err) {
+        blockedUrls.push(
+          `${boardUrl} (${err instanceof Error ? err.message : String(err)})`
+        );
+        continue;
+      }
+
+      const boardName = `${agency.name} 공개 자료실`;
+      let listHtml = '';
+      try {
+        const resp = await fetch(safeBoard, {
+          redirect: 'follow',
+          headers: { 'User-Agent': CRAWLER_USER_AGENT },
+        });
+        if (!resp.ok) {
+          errors.push(`${agency.id} (${safeBoard}): HTTP ${resp.status}`);
+          continue;
+        }
+        listHtml = await resp.text();
+      } catch (err) {
+        errors.push(
+          `${agency.id} (${safeBoard}): ${err instanceof Error ? err.message : String(err)}`
+        );
+        continue;
+      }
+
+      for (const directItem of extractLinksFromHtml(
+        listHtml,
+        safeBoard,
+        agency.id,
+        boardName,
+        maxDocsPerAgency - agencyItems.length
+      )) {
+        if (!seenUrls.has(directItem.fileUrl)) {
+          seenUrls.add(directItem.fileUrl);
+          agencyItems.push(directItem);
+        }
+      }
+
+      if (agencyItems.length < maxDocsPerAgency) {
+        const posts = extractPostLinksFromHtml(
+          listHtml,
+          safeBoard,
+          maxDocsPerAgency * 2
+        );
+        for (const post of posts) {
+          if (agencyItems.length >= maxDocsPerAgency) break;
+          try {
+            const detailResp = await fetch(post.url, {
+              redirect: 'follow',
+              headers: { 'User-Agent': CRAWLER_USER_AGENT },
+            });
+            if (!detailResp.ok) {
+              errors.push(`${agency.id} 상세(${post.url}): HTTP ${detailResp.status}`);
+              continue;
+            }
+            const detailHtml = await detailResp.text();
+            for (const att of extractAttachmentLinksFromDetailHtml(
+              detailHtml,
+              post.url,
+              agency.id,
+              boardName,
+              post.title,
+              maxDocsPerAgency - agencyItems.length
+            )) {
+              if (!seenUrls.has(att.fileUrl)) {
+                seenUrls.add(att.fileUrl);
+                agencyItems.push(att);
+              }
+            }
+          } catch (err) {
+            errors.push(
+              `${agency.id} 상세(${post.url}): ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        }
+      }
+
+      if (agencyItems.length >= maxDocsPerAgency) break;
+    }
+
+    discoveredItems.push(...agencyItems.slice(0, maxDocsPerAgency));
+  }
+
+  let ingested = 0;
+  let skippedDup = 0;
+
+  for (const item of discoveredItems) {
+    if (existingSourceUrls.has(item.fileUrl)) {
+      skippedDup += 1;
+      continue;
+    }
+
+    let meta;
+    try {
+      meta = await probeRemoteAttachmentMeta(item);
+    } catch (err) {
+      if (err instanceof SecurityPolicyError) {
+        blockedUrls.push(`${item.fileUrl} (${err.message})`);
+      } else {
+        errors.push(
+          `메타 확인 실패 (${item.fileUrl}): ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+      continue;
+    }
+
+    if (existingHashes.has(meta.shaShort)) {
+      skippedDup += 1;
+      continue;
+    }
+
+    if (!meta.fileFormat) {
+      errors.push(`지원하지 않는 포맷 건너뜀 (${item.fileUrl})`);
+      continue;
+    }
+
+    const { year, effectiveDate } = extractYearAndEffectiveDate(
+      item.title,
+      meta.fileName
+    );
+    const category = classifyCategory(item.title, meta.fileName);
+    const agencyInfo = getAgencyById(item.agencyId);
+    const docId = `${item.agencyId}-${year}-${meta.shaShort}`;
+    const collectedLabel = `${formatKstTimestamp(new Date()).slice(0, 16)} KST`;
+
+    const sections: DocumentSection[] = [
+      {
+        id: `${docId}-s1`,
+        clauseNumber: '공개 원문 안내',
+        title: item.title,
+        page: 1,
+        content: `${agencyInfo.name} 공개 자료실(${item.boardName})에서 자동 색인된 ${year}년 ${category} 문서입니다. 원본 파일(${meta.fileName})은 보안 프록시 다운로드 및 PDF 뷰어 탭을 통해 바로 열람할 수 있습니다.`,
+      },
+    ];
+
+    const newDoc: GuidelineDocument = {
+      id: docId,
+      title: item.title,
+      agencyId: item.agencyId,
+      category,
+      year,
+      effectiveDate,
+      status: 'active',
+      fileFormat: meta.fileFormat,
+      fileName: meta.fileName,
+      fileSizeKB: meta.fileSizeKB,
+      pageCount: 1,
+      textExtracted: true,
+      pdfConverted: meta.fileFormat === 'pdf',
+      extractionEngine: 'cf-workers-metadata-crawler',
+      gcsPath: `d1://eduguide-db/guidelines/${docId}`,
+      pdfGcsPath: meta.fileFormat === 'pdf' ? item.fileUrl : null,
+      sha256Short: meta.shaShort,
+      collectedAt: collectedLabel,
+      sourceChannel: item.sourceChannel,
+      sourceUrl: item.fileUrl,
+      sourceBoardName: item.boardName,
+      summary: `${agencyInfo.shortName} 공개 자료실 수집 문서: ${item.title} (${meta.fileName})`,
+      tags: [agencyInfo.shortName, category, meta.fileFormat.toUpperCase()],
+      sections,
+    };
+
+    await upsertGuideline(db, newDoc);
+    await applyLifecycleSuperseding(db, newDoc);
+    existingHashes.add(meta.shaShort);
+    existingSourceUrls.add(item.fileUrl);
+    ingested += 1;
+  }
+
+  const openGoKrKey = (env.OPEN_GO_KR_API_KEY ?? '').trim();
+  if (includeOpenGoKr && openGoKrKey) {
+    try {
+      const apiEndpoint =
+        'https://apis.data.go.kr/1741000/OrginlInfoListService/getOrginlInfoList';
+      assertPublicUrl(apiEndpoint);
+      const url = new URL(apiEndpoint);
+      url.searchParams.set('serviceKey', openGoKrKey);
+      url.searchParams.set('pageNo', '1');
+      url.searchParams.set('numOfRows', '10');
+      url.searchParams.set('infoSj', '교육 지침');
+      const apiResp = await fetch(url.toString(), {
+        headers: { 'User-Agent': CRAWLER_USER_AGENT },
+      });
+      if (apiResp.ok) {
+        const xmlText = await apiResp.text();
+        const disclosures = parseOpenGoKrXml(xmlText);
+        for (const disc of disclosures) {
+          const discHash = await sha256HexShort(disc.title, 8);
+          if (existingHashes.has(discHash)) {
+            skippedDup += 1;
+            continue;
+          }
+          const docId = `open-${disc.agencyId}-${discHash}`;
+          const category = classifyCategory(disc.title);
+          const parsedYear = Number(disc.publishedDate.slice(0, 4));
+          const year = Number.isFinite(parsedYear) && parsedYear > 2000 ? parsedYear : 2026;
+          const discDoc: GuidelineDocument = {
+            id: docId,
+            title: disc.title,
+            agencyId: disc.agencyId,
+            category,
+            year,
+            effectiveDate: disc.publishedDate,
+            status: 'active',
+            fileFormat: 'pdf',
+            fileName: disc.fileName,
+            fileSizeKB: 512,
+            pageCount: 1,
+            textExtracted: true,
+            pdfConverted: true,
+            extractionEngine: 'open.go.kr-metadata-api',
+            gcsPath: `d1://eduguide-db/open_go_kr/${docId}`,
+            pdfGcsPath:
+              disc.disclosureType === 'open_go_kr_full' && disc.attachmentUrl
+                ? disc.attachmentUrl
+                : null,
+            sha256Short: discHash,
+            collectedAt: `${formatKstTimestamp(new Date()).slice(0, 16)} KST`,
+            sourceChannel: disc.disclosureType,
+            sourceUrl: disc.attachmentUrl || disc.sourceUrl,
+            sourceBoardName: '정보공개포털(open.go.kr) > 원문정보 API',
+            summary: `${disc.institutionName} 공개 결재문서 (${disc.disclosureType})`,
+            tags: ['정보공개포털', 'open.go.kr', category],
+            sections: [
+              {
+                id: `${docId}-s1`,
+                clauseNumber: '원문정보',
+                title: disc.title,
+                page: 1,
+                content: `생산기관: ${disc.institutionName} · 공개구분: ${disc.disclosureType}`,
+              },
+            ],
+          };
+          await upsertGuideline(db, discDoc);
+          await applyLifecycleSuperseding(db, discDoc);
+          existingHashes.add(discHash);
+          ingested += 1;
+        }
+      }
+    } catch (err) {
+      errors.push(
+        `open.go.kr API 호출 실패: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  const finished = new Date();
+  const nextDate = new Date(finished.getTime() + 7 * 24 * 60 * 60 * 1000);
+  const allAfter = await loadAllGuidelines(db);
+  const coveredAgencies = new Set(allAfter.map((d) => d.agencyId)).size;
+
+  await saveBatchSummary(db, {
+    batchId,
+    scheduledCron: '매주 월요일 03:00 (KST) · Cloudflare Cron Trigger',
+    lastRunAt: `${formatKstTimestamp(finished).slice(0, 16)} KST`,
+    nextRunAt: `${formatKstTimestamp(nextDate).slice(0, 10)} 03:00 KST`,
+    agenciesCovered: Math.max(coveredAgencies, targetAgencies.length),
+    totalAgencies: AGENCIES_WITH_BOARDS.length,
+    publicOnlyVerified: blockedUrls.length === 0,
+    gcsBucket: 'd1://eduguide-db (Workers Streaming Proxy)',
+    firestoreCollection: 'D1:guidelines',
+  });
+
+  return {
+    batchId,
+    dryRun: false,
+    startedAt: started.toISOString(),
+    finishedAt: finished.toISOString(),
+    agenciesProcessed: targetAgencies.length,
+    documentsDiscovered: discoveredItems.length,
+    documentsIngested: ingested,
+    documentsSkippedDuplicate: skippedDup,
+    blockedUrls,
+    errors,
+  };
+}

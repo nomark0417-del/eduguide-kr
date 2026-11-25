@@ -1,0 +1,21 @@
+{
+  "name": "eduguide-kr-workspace",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "cf:types": "wrangler types",
+    "web:build": "npm --prefix web run build",
+    "db:migrate:local": "wrangler d1 migrations apply eduguide-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply eduguide-db --remote",
+    "test:worker": "vitest run --config vitest.worker.config.ts",
+    "typecheck:worker": "tsc -p tsconfig.worker.json --noEmit",
+    "dev": "npm run web:build && wrangler dev --port 8787",
+    "deploy": "npm run web:build && wrangler deploy"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.5",
+    "wrangler": "^4.0.0"
+  }
+}

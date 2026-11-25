@@ -1,0 +1,178 @@
+import { getAgencyById } from '../data/agencies';
+import { LAW_LEVEL_META } from '../data/mockLaws';
+import type {
+  GuidelineCategory,
+  LawBundle,
+  LawClauseRef,
+  LegalBasisCitation,
+  ThreeTierRow,
+} from '../types/guideline';
+import { tokenizeQuery } from './search';
+
+export interface LawRowMatch {
+  bundle: LawBundle;
+  row: ThreeTierRow;
+  score: number;
+}
+
+function getClauseSearchText(clause: LawClauseRef | null | undefined): string {
+  if (!clause) return '';
+  return `${clause.lawName} ${clause.articleNumber} ${clause.articleTitle} ${clause.content}`;
+}
+
+export function getRowSearchText(bundle: LawBundle, row: ThreeTierRow): string {
+  const ordText = (row.relatedOrdinances ?? [])
+    .map((o) => `${getAgencyById(o.agencyId).name} ${getClauseSearchText(o)}`)
+    .join(' ');
+  return [
+    bundle.title,
+    bundle.statuteName,
+    bundle.decreeName,
+    bundle.ruleName,
+    bundle.tags.join(' '),
+    row.topic,
+    getClauseSearchText(row.statute),
+    getClauseSearchText(row.decree),
+    getClauseSearchText(row.rule),
+    getClauseSearchText(row.delegatedAdminRule),
+    ordText,
+  ]
+    .join(' ')
+    .toLowerCase();
+}
+
+export function searchLawRows(
+  bundles: LawBundle[],
+  query: string,
+  category?: GuidelineCategory | 'all'
+): LawRowMatch[] {
+  const tokens = tokenizeQuery(query);
+  const filteredBundles =
+    category && category !== 'all'
+      ? bundles.filter((b) => b.category === category)
+      : bundles;
+
+  const results: LawRowMatch[] = [];
+
+  for (const bundle of filteredBundles) {
+    for (const row of bundle.rows) {
+      if (tokens.length === 0) {
+        results.push({ bundle, row, score: 1 });
+        continue;
+      }
+
+      const corpus = getRowSearchText(bundle, row);
+      const topicLower = `${row.topic} ${bundle.statuteName} ${row.statute.articleNumber} ${row.decree?.articleNumber ?? ''}`.toLowerCase();
+
+      let hits = 0;
+      let score = 0;
+      for (const token of tokens) {
+        const t = token.toLowerCase();
+        if (corpus.includes(t)) {
+          hits += 1;
+          score += topicLower.includes(t) ? 8 : 3;
+        }
+      }
+
+      const minRequired =
+        tokens.length <= 2
+          ? tokens.length
+          : Math.max(2, Math.ceil(tokens.length * 0.5));
+
+      if (hits >= minRequired) {
+        results.push({ bundle, row, score });
+      }
+    }
+  }
+
+  return results.sort((a, b) => b.score - a.score);
+}
+
+export function getLawRowsForDocument(
+  docId: string,
+  bundles: LawBundle[]
+): Array<{ bundle: LawBundle; row: ThreeTierRow }> {
+  const list: Array<{ bundle: LawBundle; row: ThreeTierRow }> = [];
+  for (const bundle of bundles) {
+    for (const row of bundle.rows) {
+      if (row.relatedGuidelineIds.includes(docId)) {
+        list.push({ bundle, row });
+      }
+    }
+  }
+  return list;
+}
+
+export function findLegalBasisForQuery(
+  query: string,
+  bundles: LawBundle[],
+  limit = 3
+): LegalBasisCitation[] {
+  const tokens = tokenizeQuery(query);
+  if (tokens.length === 0) return [];
+
+  const matches = searchLawRows(bundles, query);
+  return matches.slice(0, limit).map(({ bundle, row }) => ({
+    bundleId: bundle.id,
+    rowId: row.id,
+    lawName: row.statute.lawName,
+    articleNumber: row.statute.articleNumber,
+    articleTitle: row.statute.articleTitle,
+    levelLabel: LAW_LEVEL_META[row.statute.lawLevel].label,
+    summary: row.topic,
+    lawGoKrUrl: row.statute.lawGoKrUrl,
+  }));
+}
+
+function escapeCsvCell(value: string): string {
+  if (/[",\n\r]/.test(value)) {
+    return `"${value.replace(/"/g, '""')}"`;
+  }
+  return value;
+}
+
+function formatClauseForCsv(clause: LawClauseRef | null | undefined): string {
+  if (!clause) return '-';
+  return `${clause.lawName} ${clause.articleNumber} (${clause.articleTitle}): ${clause.content}`;
+}
+
+export function formatLawThreeTierCsv(
+  bundle: LawBundle,
+  rows: ThreeTierRow[]
+): string {
+  const headers = [
+    '법령 세트',
+    '비교 주제',
+    '1단 법률',
+    '2단 시행령',
+    '3단 시행규칙/행정규칙',
+    '연계 자치법규(시도 조례)',
+    '국가법령정보센터 URL',
+  ];
+
+  const csvRows = rows.map((row) => {
+    const ordText =
+      row.relatedOrdinances && row.relatedOrdinances.length > 0
+        ? row.relatedOrdinances
+            .map(
+              (o) =>
+                `[${getAgencyById(o.agencyId).shortName}] ${formatClauseForCsv(o)}`
+            )
+            .join(' / ')
+        : '-';
+
+    return [
+      bundle.title,
+      row.topic,
+      formatClauseForCsv(row.statute),
+      formatClauseForCsv(row.decree),
+      formatClauseForCsv(row.rule ?? row.delegatedAdminRule),
+      ordText,
+      row.statute.lawGoKrUrl,
+    ]
+      .map(escapeCsvCell)
+      .join(',');
+  });
+
+  return '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...csvRows].join('\r\n');
+}

@@ -1,0 +1,416 @@
+import { AGENCIES } from '../../web/src/data/agencies';
+import { MOCK_LAW_BUNDLES } from '../../web/src/data/mockLaws';
+import type {
+  CrawlRunRequest,
+  FileFormat,
+  GuidelineCategory,
+  SortOption,
+  SourceChannel,
+} from '../../web/src/types/guideline';
+import { buildSignedTxtContent, filterAndRankGuidelines } from '../../web/src/utils/search';
+import { runCrawlPipeline } from './crawler';
+import {
+  getBatchSummary,
+  getGuidelineById,
+  loadAllGuidelines,
+} from './repository';
+import {
+  assertPublicUrl,
+  timingSafeVerify,
+  verifyDownloadToken,
+} from './security';
+import {
+  askGeminiRag,
+  buildSignedUrlResponse,
+  fetchLawServiceProxy,
+  handleTelegramWebhook,
+  searchLawsProxy,
+  simulateTelegramReply,
+} from './services';
+
+const CORS_HEADERS: Record<string, string> = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, HEAD, OPTIONS',
+  'Access-Control-Allow-Headers':
+    'Content-Type, X-Crawl-Token, X-Telegram-Bot-Api-Secret-Token',
+};
+
+function jsonResponse(
+  data: unknown,
+  status = 200,
+  extraHeaders: Record<string, string> = {}
+): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...CORS_HEADERS,
+      ...extraHeaders,
+    },
+  });
+}
+
+function splitParam(val: string | null): string[] {
+  if (!val) return [];
+  return val
+    .split(',')
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
+function hasText(val: string | undefined): boolean {
+  return Boolean(val && val.trim().length > 0);
+}
+
+async function handleApiRequest(
+  request: Request,
+  env: Env,
+  url: URL
+): Promise<Response> {
+  const path = url.pathname;
+  const method = request.method.toUpperCase();
+
+  if (method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+
+  if (path === '/health' && method === 'GET') {
+    return jsonResponse({
+      status: 'ok',
+      runtime: 'cloudflare-workers',
+      modes: {
+        gcs: 'local_fallback',
+        firestore: 'live',
+        d1: 'live',
+        geminiFileSearch: hasText(env.GEMINI_API_KEY) ? 'live' : 'local_fallback',
+        lawApi: hasText(env.LAW_API_OC) ? 'live' : 'seed_fallback',
+        telegram: hasText(env.TELEGRAM_BOT_TOKEN) ? 'live' : 'dry_run',
+      },
+    });
+  }
+
+  if (path === '/api/agencies' && method === 'GET') {
+    return jsonResponse(AGENCIES);
+  }
+
+  if (path === '/api/guidelines' && method === 'GET') {
+    const allDocs = await loadAllGuidelines(env.DB);
+    const activeOnlyParam = url.searchParams.get('activeOnly');
+    const activeOnly = activeOnlyParam === null ? true : activeOnlyParam !== 'false';
+    const rawSort = url.searchParams.get('sortBy');
+    const sortBy: SortOption =
+      rawSort === 'relevance' || rawSort === 'agency' ? rawSort : 'latest';
+
+    const years = splitParam(url.searchParams.get('years'))
+      .map((y) => Number(y))
+      .filter((n) => Number.isFinite(n));
+
+    const results = filterAndRankGuidelines(allDocs, {
+      query: url.searchParams.get('q') ?? '',
+      agencyIds: splitParam(url.searchParams.get('agencyIds')),
+      categories: splitParam(url.searchParams.get('categories')) as GuidelineCategory[],
+      years,
+      formats: splitParam(url.searchParams.get('formats')) as FileFormat[],
+      sourceChannels: splitParam(url.searchParams.get('sourceChannels')) as SourceChannel[],
+      activeOnly,
+      sortBy,
+    });
+    return jsonResponse(results);
+  }
+
+  const signedMatch = path.match(/^\/api\/guidelines\/([^/]+)\/signed-url$/);
+  if (signedMatch && method === 'POST') {
+    const docId = decodeURIComponent(signedMatch[1]);
+    const built = await buildSignedUrlResponse(docId, url.origin, env.DB, env);
+    if (!built) {
+      return jsonResponse({ detail: `문서를 찾을 수 없습니다: ${docId}` }, 404);
+    }
+    return jsonResponse(built.payload);
+  }
+
+  const downloadMatch = path.match(/^\/api\/guidelines\/([^/]+)\/download$/);
+  if (downloadMatch && method === 'GET') {
+    const docId = decodeURIComponent(downloadMatch[1]);
+    const doc = await getGuidelineById(env.DB, docId);
+    if (!doc) {
+      return jsonResponse({ detail: `문서를 찾을 수 없습니다: ${docId}` }, 404);
+    }
+
+    const expiresParam = url.searchParams.get('expires');
+    const sigParam = url.searchParams.get('sig');
+    if (expiresParam !== null || sigParam !== null) {
+      const expiresTs = expiresParam !== null ? Number(expiresParam) : null;
+      const valid = await verifyDownloadToken(
+        doc.id,
+        doc.sha256Short,
+        expiresTs,
+        sigParam,
+        env.CRAWL_ADMIN_TOKEN ?? ''
+      );
+      if (!valid) {
+        return jsonResponse(
+          { detail: '서명된 다운로드 링크가 유효하지 않거나 만료되었습니다.' },
+          403
+        );
+      }
+    }
+
+    const isProxyableOriginal =
+      doc.extractionEngine.startsWith('cf-workers') ||
+      (doc.sourceChannel === 'open_go_kr_full' && Boolean(doc.pdfGcsPath));
+
+    if (isProxyableOriginal) {
+      try {
+        const safeUrl = assertPublicUrl(doc.sourceUrl);
+        const upstream = await fetch(safeUrl, { redirect: 'follow' });
+        if (upstream.ok && upstream.body) {
+          assertPublicUrl(upstream.url || safeUrl);
+          const contentType =
+            doc.fileFormat === 'pdf'
+              ? 'application/pdf'
+              : doc.fileFormat === 'hwpx'
+                ? 'application/vnd.hancom.hwpx'
+                : 'application/x-hwp';
+          return new Response(upstream.body, {
+            status: 200,
+            headers: {
+              'Content-Type': contentType,
+              'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(doc.fileName)}`,
+              ...CORS_HEADERS,
+            },
+          });
+        }
+      } catch {
+        // Fallback to extracted text when upstream file is unreachable
+      }
+    }
+
+    const txtContent = buildSignedTxtContent(doc);
+    return new Response(txtContent, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${doc.id}_extracted.txt"`,
+        ...CORS_HEADERS,
+      },
+    });
+  }
+
+  const pdfMatch = path.match(/^\/api\/guidelines\/([^/]+)\/pdf$/);
+  if (pdfMatch && (method === 'GET' || method === 'HEAD')) {
+    const docId = decodeURIComponent(pdfMatch[1]);
+    const doc = await getGuidelineById(env.DB, docId);
+    if (!doc) {
+      return jsonResponse({ detail: `문서를 찾을 수 없습니다: ${docId}` }, 404);
+    }
+
+    const candidatePdfUrl =
+      doc.pdfGcsPath && /^https?:\/\//i.test(doc.pdfGcsPath)
+        ? doc.pdfGcsPath
+        : doc.extractionEngine.startsWith('cf-workers') && doc.fileFormat === 'pdf'
+          ? doc.sourceUrl
+          : null;
+
+    if (!candidatePdfUrl) {
+      return jsonResponse(
+        { detail: '변환된 PDF 바이너리가 아직 저장되지 않았습니다.' },
+        404
+      );
+    }
+
+    try {
+      const safePdfUrl = assertPublicUrl(candidatePdfUrl);
+      const upstream = await fetch(safePdfUrl, {
+        method,
+        redirect: 'follow',
+      });
+      if (!upstream.ok) {
+        return jsonResponse(
+          { detail: '변환된 PDF 바이너리를 불러올 수 없습니다.' },
+          404
+        );
+      }
+      assertPublicUrl(upstream.url || safePdfUrl);
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': `inline; filename="${doc.id}.pdf"`,
+        ...CORS_HEADERS,
+      };
+      const lenHeader = upstream.headers.get('content-length');
+      if (lenHeader) headers['Content-Length'] = lenHeader;
+      return new Response(method === 'HEAD' ? null : upstream.body, {
+        status: 200,
+        headers,
+      });
+    } catch {
+      return jsonResponse(
+        { detail: '변환된 PDF 바이너리가 아직 저장되지 않았습니다.' },
+        404
+      );
+    }
+  }
+
+  const detailMatch = path.match(/^\/api\/guidelines\/([^/]+)$/);
+  if (detailMatch && method === 'GET') {
+    const docId = decodeURIComponent(detailMatch[1]);
+    const doc = await getGuidelineById(env.DB, docId);
+    if (!doc) {
+      return jsonResponse({ detail: `문서를 찾을 수 없습니다: ${docId}` }, 404);
+    }
+    return jsonResponse(doc);
+  }
+
+  if (path === '/api/rag/ask' && method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      query?: string;
+      includeDeprecated?: boolean;
+    };
+    const answer = await askGeminiRag(
+      env.DB,
+      env,
+      String(body.query ?? ''),
+      Boolean(body.includeDeprecated)
+    );
+    return jsonResponse(answer);
+  }
+
+  if (path === '/api/laws/bundles' && method === 'GET') {
+    return jsonResponse(MOCK_LAW_BUNDLES);
+  }
+
+  if (path === '/api/laws/search' && method === 'GET') {
+    const query = url.searchParams.get('query') ?? '';
+    const rawTarget = url.searchParams.get('target');
+    const target =
+      rawTarget === 'admrul' || rawTarget === 'ordin' ? rawTarget : 'law';
+    const result = await searchLawsProxy(env.DB, env, query, target);
+    return jsonResponse(result);
+  }
+
+  const lawServiceMatch = path.match(/^\/api\/laws\/service\/([^/]+)\/([^/]+)$/);
+  if (lawServiceMatch && method === 'GET') {
+    const rawTarget = decodeURIComponent(lawServiceMatch[1]);
+    const lawId = decodeURIComponent(lawServiceMatch[2]);
+    const target =
+      rawTarget === 'thdCmp' ||
+      rawTarget === 'admrul' ||
+      rawTarget === 'ordin'
+        ? rawTarget
+        : 'law';
+    const detail = await fetchLawServiceProxy(env.DB, env, target, lawId);
+    return jsonResponse(detail);
+  }
+
+  if (path === '/api/batch/summary' && method === 'GET') {
+    const summary = await getBatchSummary(env.DB);
+    return jsonResponse(summary);
+  }
+
+  if (path === '/api/crawl/run' && method === 'POST') {
+    const tokenOk = await timingSafeVerify(
+      request.headers.get('X-Crawl-Token'),
+      env.CRAWL_ADMIN_TOKEN
+    );
+    if (!tokenOk) {
+      return jsonResponse({ detail: '유효하지 않은 수집 실행 토큰입니다.' }, 403);
+    }
+
+    const payload = (await request.json().catch(() => ({}))) as CrawlRunRequest;
+    const result = await runCrawlPipeline(env.DB, env, payload);
+    return jsonResponse(result);
+  }
+
+  if (path === '/api/telegram/simulate' && method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as { query?: string };
+    const query = String(body.query ?? '').trim();
+    if (!query) {
+      return jsonResponse({ detail: 'query 필드가 필요합니다.' }, 400);
+    }
+    const baseWebUrl = (env.WEBAPP_PUBLIC_URL ?? url.origin).trim() || url.origin;
+    const reply = await simulateTelegramReply(env.DB, env, query, baseWebUrl);
+    return jsonResponse(reply);
+  }
+
+  if (path === '/webhook/telegram' && method === 'POST') {
+    const secretOk = await timingSafeVerify(
+      request.headers.get('X-Telegram-Bot-Api-Secret-Token'),
+      env.TELEGRAM_WEBHOOK_SECRET
+    );
+    if (!secretOk) {
+      return jsonResponse({ detail: 'Invalid Telegram webhook secret' }, 403);
+    }
+
+    const update = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+    const baseWebUrl = (env.WEBAPP_PUBLIC_URL ?? url.origin).trim() || url.origin;
+    const outcome = await handleTelegramWebhook(env.DB, env, update, baseWebUrl);
+    return jsonResponse(outcome);
+  }
+
+  return jsonResponse({ detail: `Not Found: ${path}` }, 404);
+}
+
+export default {
+  async fetch(
+    request: Request,
+    env: Env,
+    _ctx: ExecutionContext
+  ): Promise<Response> {
+    const url = new URL(request.url);
+    try {
+      const isApiRoute =
+        url.pathname === '/health' ||
+        url.pathname.startsWith('/api/') ||
+        url.pathname.startsWith('/webhook/');
+
+      if (isApiRoute) {
+        console.log(
+          JSON.stringify({
+            message: 'api_request',
+            method: request.method,
+            path: url.pathname,
+          })
+        );
+        return await handleApiRequest(request, env, url);
+      }
+
+      if (env.ASSETS) {
+        return await env.ASSETS.fetch(request);
+      }
+
+      return new Response('Not Found', { status: 404 });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.error(
+        JSON.stringify({
+          message: 'worker_unhandled_error',
+          path: url.pathname,
+          error: errMsg,
+        })
+      );
+      return jsonResponse({ detail: 'Internal Server Error', error: errMsg }, 500);
+    }
+  },
+
+  async scheduled(
+    _controller: ScheduledController,
+    env: Env,
+    ctx: ExecutionContext
+  ): Promise<void> {
+    ctx.waitUntil(
+      runCrawlPipeline(env.DB, env, {
+        dryRun: false,
+        maxDocsPerAgency: 1,
+        includeOpenGoKr: true,
+      }).then((res) => {
+        console.log(
+          JSON.stringify({
+            message: 'scheduled_crawl_completed',
+            batchId: res.batchId,
+            ingested: res.documentsIngested,
+            errors: res.errors.length,
+          })
+        );
+      })
+    );
+  },
+} satisfies ExportedHandler<Env>;
