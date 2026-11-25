@@ -35,7 +35,7 @@
   },
   "vars": {
     "WEBAPP_PUBLIC_URL": "https://eduguide-kr.nomark0417.workers.dev",
-    "GEMINI_MODEL": "gemini-2.5-flash",
+    "GEMINI_MODEL": "gemini-3.6-flash",
     "LAW_CACHE_TTL_SECONDS": "3600"
   }
 }

@@ -41,6 +41,10 @@ export function getRowSearchText(bundle: LawBundle, row: ThreeTierRow): string {
     .toLowerCase();
 }
 
+export function normalizeKoreanSearchText(input: string): string {
+  return input.toLowerCase().replace(/[·ㆍ•・\s]+/g, '');
+}
+
 export function searchLawRows(
   bundles: LawBundle[],
   query: string,
@@ -62,15 +66,24 @@ export function searchLawRows(
       }
 
       const corpus = getRowSearchText(bundle, row);
+      const normalizedCorpus = normalizeKoreanSearchText(corpus);
       const topicLower = `${row.topic} ${bundle.statuteName} ${row.statute.articleNumber} ${row.decree?.articleNumber ?? ''}`.toLowerCase();
+      const normalizedTopic = normalizeKoreanSearchText(topicLower);
 
       let hits = 0;
       let score = 0;
       for (const token of tokens) {
         const t = token.toLowerCase();
-        if (corpus.includes(t)) {
+        const normToken = normalizeKoreanSearchText(t);
+        const matched =
+          corpus.includes(t) ||
+          (normToken.length > 0 && normalizedCorpus.includes(normToken));
+        if (matched) {
           hits += 1;
-          score += topicLower.includes(t) ? 8 : 3;
+          const isTopic =
+            topicLower.includes(t) ||
+            (normToken.length > 0 && normalizedTopic.includes(normToken));
+          score += isTopic ? 8 : 3;
         }
       }
 

@@ -9,7 +9,11 @@ import type {
   RagCitation,
   TelegramBotReply,
 } from '../../web/src/types/guideline';
-import { findLegalBasisForQuery, searchLawRows } from '../../web/src/utils/law';
+import {
+  findLegalBasisForQuery,
+  normalizeKoreanSearchText,
+  searchLawRows,
+} from '../../web/src/utils/law';
 import {
   filterAndRankGuidelines,
   findBestSnippet,
@@ -20,12 +24,45 @@ import { assertPublicUrl, signDownloadToken } from './security';
 
 const LAW_SEARCH_ENDPOINT = 'https://www.law.go.kr/DRF/lawSearch.do';
 const LAW_SERVICE_ENDPOINT = 'https://www.law.go.kr/DRF/lawService.do';
+const DEFAULT_GEMINI_MODEL = 'gemini-3.6-flash';
+const GEMINI_FALLBACK_MODELS = [
+  'gemini-3.6-flash',
+  'gemini-3.5-flash',
+  'gemini-3.1-flash-lite',
+] as const;
 
 function matchBundleId(lawName: string): string | null {
+  const normLawName = normalizeKoreanSearchText(lawName);
   for (const b of MOCK_LAW_BUNDLES) {
-    if (lawName.includes(b.statuteName) || b.title.includes(lawName)) {
+    if (
+      lawName.includes(b.statuteName) ||
+      b.title.includes(lawName) ||
+      (normLawName.length > 0 &&
+        (normLawName.includes(normalizeKoreanSearchText(b.statuteName)) ||
+          normalizeKoreanSearchText(b.title).includes(normLawName)))
+    ) {
       return b.id;
     }
+  }
+  return null;
+}
+
+function isLawApiRejectionPayload(
+  data: unknown
+): { result: string; msg: string } | null {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const obj = data as Record<string, unknown>;
+  const hasLawData =
+    'LawSearch' in obj ||
+    'AdmRulSearch' in obj ||
+    'OrdinSearch' in obj ||
+    'Law' in obj ||
+    'AdmRulInfo' in obj ||
+    'OrdinInfo' in obj ||
+    'ThdCmp' in obj;
+  if (hasLawData) return null;
+  if (typeof obj.result === 'string' && typeof obj.msg === 'string') {
+    return { result: obj.result, msg: obj.msg };
   }
   return null;
 }
@@ -106,60 +143,84 @@ export async function askGeminiRag(
   });
 
   const apiKey = (env.GEMINI_API_KEY ?? '').trim();
-  const model = (env.GEMINI_MODEL ?? 'gemini-2.5-flash').trim() || 'gemini-2.5-flash';
+  const configuredModel =
+    (env.GEMINI_MODEL ?? DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
+  const candidateModels = Array.from(
+    new Set<string>([configuredModel, ...GEMINI_FALLBACK_MODELS])
+  );
 
   if (apiKey && (topDocs.length > 0 || legalBasis.length > 0)) {
-    try {
-      const contextLines = [
-        ...keyPoints,
-        ...legalBasis.map(
-          (b) => `[법령] ${b.lawName} ${b.articleNumber} (${b.articleTitle}): ${b.summary}`
-        ),
-      ].join('\n');
+    const contextLines = [
+      ...keyPoints,
+      ...legalBasis.map(
+        (b) => `[법령] ${b.lawName} ${b.articleNumber} (${b.articleTitle}): ${b.summary}`
+      ),
+    ].join('\n');
 
-      const prompt = [
-        '당신은 대한민국 교육부 및 17개 시도교육청 공개 지침 안내 어시스턴트입니다.',
-        '아래 제공된 현행 지침과 법령 근거만을 바탕으로 질문에 간결하고 정확하게 한국어 2~3문장으로 답하세요.',
-        '근거에 없는 수치나 처분 기준을 임의로 지어내지 마세요.',
-        '',
-        `질의: ${trimmed}`,
-        '',
-        '근거 자료:',
-        contextLines,
-      ].join('\n');
+    const prompt = [
+      '당신은 대한민국 교육부 및 17개 시도교육청 공개 지침 안내 어시스턴트입니다.',
+      '아래 제공된 현행 지침과 법령 근거만을 바탕으로 질문에 간결하고 정확하게 한국어 2~3문장으로 답하세요.',
+      '근거에 없는 수치나 처분 기준을 임의로 지어내지 마세요.',
+      '',
+      `질의: ${trimmed}`,
+      '',
+      '근거 자료:',
+      contextLines,
+    ].join('\n');
 
-      const body: Record<string, unknown> = {
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.2, maxOutputTokens: 420 },
-      };
+    const body: Record<string, unknown> = {
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      generationConfig: {
+        temperature: 0.2,
+        maxOutputTokens: 512,
+        thinkingConfig: { thinkingBudget: 0 },
+      },
+    };
 
-      const fileSearchStore = (env.GEMINI_FILE_SEARCH_STORE_NAME ?? '').trim();
-      if (fileSearchStore) {
-        body.tools = [
-          {
-            file_search: {
-              file_search_store_names: [fileSearchStore],
-              ...(includeDeprecated
-                ? {}
-                : { metadata_filter: 'status != "deprecated"' }),
-            },
-          },
-        ];
-      }
-
-      const resp = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+    const fileSearchStore = (env.GEMINI_FILE_SEARCH_STORE_NAME ?? '').trim();
+    if (fileSearchStore) {
+      body.tools = [
         {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey,
+          file_search: {
+            file_search_store_names: [fileSearchStore],
+            ...(includeDeprecated
+              ? {}
+              : { metadata_filter: 'status != "deprecated"' }),
           },
-          body: JSON.stringify(body),
-        }
-      );
+        },
+      ];
+    }
 
-      if (resp.ok) {
+    for (const candidateModel of candidateModels) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 10000);
+      try {
+        const resp = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidateModel)}:generateContent`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': apiKey,
+            },
+            body: JSON.stringify(body),
+            signal: controller.signal,
+          }
+        );
+
+        if (!resp.ok) {
+          const detail = (await resp.text().catch(() => '')).slice(0, 240);
+          console.error(
+            JSON.stringify({
+              message: 'gemini_model_attempt_failed',
+              model: candidateModel,
+              status: resp.status,
+              detail,
+            })
+          );
+          continue;
+        }
+
         const json = (await resp.json()) as {
           candidates?: Array<{
             content?: { parts?: Array<{ text?: string }> };
@@ -179,17 +240,21 @@ export async function askGeminiRag(
             citations,
             legalBasis,
             excludedDeprecatedCount: deprecatedMatches.length,
-            engineLabel: `Gemini (${model}) · Cloudflare D1 RAG`,
+            engineLabel: `Gemini (${candidateModel}) · Cloudflare D1 RAG`,
           };
         }
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            message: 'gemini_model_attempt_failed',
+            model: candidateModel,
+            status: 0,
+            detail: (err instanceof Error ? err.message : String(err)).slice(0, 240),
+          })
+        );
+      } finally {
+        clearTimeout(timeoutId);
       }
-    } catch (err) {
-      console.error(
-        JSON.stringify({
-          message: 'gemini_rag_fallback',
-          error: err instanceof Error ? err.message : String(err),
-        })
-      );
     }
   }
 
@@ -338,6 +403,9 @@ export async function searchLawsProxy(
 
   const lawOc = (env.LAW_API_OC ?? '').trim();
   const ttl = Number(env.LAW_CACHE_TTL_SECONDS ?? '3600') || 3600;
+  const lawReferer =
+    (env.WEBAPP_PUBLIC_URL ?? 'https://eduguide-kr.nomark0417.workers.dev').trim() ||
+    'https://eduguide-kr.nomark0417.workers.dev';
 
   if (lawOc && query.trim()) {
     try {
@@ -349,21 +417,36 @@ export async function searchLawsProxy(
       url.searchParams.set('query', query.trim());
       url.searchParams.set('display', '20');
 
-      const resp = await fetch(url.toString());
+      const resp = await fetch(url.toString(), {
+        headers: { Referer: lawReferer },
+      });
       if (resp.ok) {
         const text = await resp.text();
         if (text.trim().startsWith('{') || text.trim().startsWith('[')) {
-          const liveItems = parseLawSearchJson(JSON.parse(text), target);
-          if (liveItems.length > 0) {
-            const liveRes: LawSearchResponse = {
-              query,
-              target,
-              sourceMode: 'live',
-              items: liveItems,
-              bundles: matchedBundles,
-            };
-            await setCachedLawPayload(db, cacheKey, liveRes, ttl);
-            return liveRes;
+          const parsedJson = JSON.parse(text) as unknown;
+          const rejection = isLawApiRejectionPayload(parsedJson);
+          if (rejection) {
+            console.error(
+              JSON.stringify({
+                message: 'law_api_auth_rejected',
+                endpoint: 'lawSearch',
+                result: rejection.result,
+                msg: rejection.msg,
+              })
+            );
+          } else {
+            const liveItems = parseLawSearchJson(parsedJson, target);
+            if (liveItems.length > 0) {
+              const liveRes: LawSearchResponse = {
+                query,
+                target,
+                sourceMode: 'live',
+                items: liveItems,
+                bundles: matchedBundles,
+              };
+              await setCachedLawPayload(db, cacheKey, liveRes, ttl);
+              return liveRes;
+            }
           }
         }
       }
@@ -384,7 +467,7 @@ export async function searchLawsProxy(
     items: seedItems,
     bundles: matchedBundles,
   };
-  await setCachedLawPayload(db, cacheKey, seedRes, ttl);
+  await setCachedLawPayload(db, cacheKey, seedRes, lawOc ? 30 : ttl);
   return seedRes;
 }
 
@@ -400,6 +483,9 @@ export async function fetchLawServiceProxy(
 
   const lawOc = (env.LAW_API_OC ?? '').trim();
   const ttl = Number(env.LAW_CACHE_TTL_SECONDS ?? '3600') || 3600;
+  const lawReferer =
+    (env.WEBAPP_PUBLIC_URL ?? 'https://eduguide-kr.nomark0417.workers.dev').trim() ||
+    'https://eduguide-kr.nomark0417.workers.dev';
 
   if (lawOc) {
     try {
@@ -409,15 +495,29 @@ export async function fetchLawServiceProxy(
       url.searchParams.set('target', target);
       url.searchParams.set('ID', lawId);
       url.searchParams.set('type', 'JSON');
-      const resp = await fetch(url.toString());
+      const resp = await fetch(url.toString(), {
+        headers: { Referer: lawReferer },
+      });
       if (resp.ok) {
         const text = await resp.text();
         const data = text.trim().startsWith('{')
-          ? JSON.parse(text)
+          ? (JSON.parse(text) as unknown)
           : { rawXml: text };
-        const out = { sourceMode: 'live', target, id: lawId, data };
-        await setCachedLawPayload(db, cacheKey, out, ttl);
-        return out;
+        const rejection = isLawApiRejectionPayload(data);
+        if (rejection) {
+          console.error(
+            JSON.stringify({
+              message: 'law_api_auth_rejected',
+              endpoint: 'lawService',
+              result: rejection.result,
+              msg: rejection.msg,
+            })
+          );
+        } else {
+          const out = { sourceMode: 'live', target, id: lawId, data };
+          await setCachedLawPayload(db, cacheKey, out, ttl);
+          return out;
+        }
       }
     } catch (err) {
       console.error(
@@ -432,7 +532,7 @@ export async function fetchLawServiceProxy(
   for (const bundle of MOCK_LAW_BUNDLES) {
     if (bundle.lawId === lawId || bundle.mstId === lawId || bundle.id === lawId) {
       const out = { sourceMode: 'seed', target, id: lawId, data: bundle };
-      await setCachedLawPayload(db, cacheKey, out, ttl);
+      await setCachedLawPayload(db, cacheKey, out, lawOc ? 30 : ttl);
       return out;
     }
   }

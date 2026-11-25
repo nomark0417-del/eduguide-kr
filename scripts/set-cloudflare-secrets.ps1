@@ -40,7 +40,7 @@ Write-Host " Cloudflare Workers 시크릿 터미널 등록 ($Target)" -Foregroun
 Write-Host " * 입력값은 화면에 마스킹되며, Enter만 누르면 기존 값을 유지/건너뜁니다." -ForegroundColor Gray
 Write-Host "====================================================================" -ForegroundColor Cyan
 
-$entered = @{}
+$entered = [ordered]@{}
 foreach ($spec in $SecretSpecs) {
     $sec = Read-Host -Prompt "$($spec.Name) [$($spec.Label)]" -AsSecureString
     if ($sec.Length -gt 0) {
@@ -50,8 +50,13 @@ foreach ($spec in $SecretSpecs) {
         } finally {
             [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
         }
-        if ($plain.Trim().Length -gt 0) {
-            $entered[$spec.Name] = $plain.Trim()
+        $clean = ($plain -replace '[\r\n]+', '').Trim()
+        if ($clean.Length -ge 2 -and (($clean.StartsWith('"') -and $clean.EndsWith('"')) -or ($clean.StartsWith("'") -and $clean.EndsWith("'")))) {
+            $clean = $clean.Substring(1, $clean.Length - 2).Trim()
+        }
+        $plain = $null
+        if ($clean.Length -gt 0) {
+            $entered[$spec.Name] = $clean
         }
     }
 }
@@ -88,17 +93,24 @@ if ($Target -in @("both", "local")) {
 }
 
 if ($Target -in @("both", "remote")) {
+    $tmpJson = [System.IO.Path]::Combine(
+        [System.IO.Path]::GetTempPath(),
+        "wrangler-secrets-$([guid]::NewGuid().ToString('N')).json"
+    )
     Push-Location $RootDir
     try {
-        foreach ($kv in $entered.GetEnumerator()) {
-            Write-Host "원격 시크릿 업로드 중: $($kv.Key) -> $WorkerName" -ForegroundColor Cyan
-            $kv.Value | & npx wrangler secret put $kv.Key --name $WorkerName
-            if ($LASTEXITCODE -ne 0) {
-                throw "wrangler secret put 실패: $($kv.Key)"
-            }
+        $jsonPayload = $entered | ConvertTo-Json -Depth 2
+        [System.IO.File]::WriteAllText($tmpJson, $jsonPayload, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Host "원격 시크릿 일괄 업로드 중: $($entered.Count)개 키 -> $WorkerName" -ForegroundColor Cyan
+        & npx wrangler secret bulk $tmpJson --name $WorkerName
+        if ($LASTEXITCODE -ne 0) {
+            throw "wrangler secret bulk 실패"
         }
         Write-Host "[완료] 원격 Cloudflare Worker($WorkerName)에 시크릿 등록을 완료했습니다." -ForegroundColor Green
     } finally {
+        if (Test-Path $tmpJson) {
+            Remove-Item -LiteralPath $tmpJson -Force -ErrorAction SilentlyContinue
+        }
         Pop-Location
     }
 

@@ -18,7 +18,22 @@ import {
 import { assertPublicUrl, SecurityPolicyError, sha256HexShort } from './security';
 
 const CRAWLER_USER_AGENT = 'Mozilla/5.0 (compatible; EduGuidePublicCrawler/1.0)';
+const DEFAULT_FETCH_TIMEOUT_MS = 8000;
 const SUPPORTED_EXTENSIONS = ['.hwpx', '.hwp', '.pdf'] as const;
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = DEFAULT_FETCH_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 const POST_DETAIL_PATTERNS = [
   'selectnttinfo',
   'bbsview',
@@ -549,11 +564,15 @@ async function probeRemoteAttachmentMeta(
   let finalUrl = safeUrl;
 
   try {
-    const headResp = await fetch(safeUrl, {
-      method: 'HEAD',
-      redirect: 'follow',
-      headers: { 'User-Agent': CRAWLER_USER_AGENT },
-    });
+    const headResp = await fetchWithTimeout(
+      safeUrl,
+      {
+        method: 'HEAD',
+        redirect: 'follow',
+        headers: { 'User-Agent': CRAWLER_USER_AGENT },
+      },
+      6000
+    );
     if (headResp.ok) {
       assertPublicUrl(headResp.url || safeUrl);
       finalUrl = headResp.url || safeUrl;
@@ -576,6 +595,7 @@ async function probeRemoteAttachmentMeta(
 
   if (!detectedFmt || !cd) {
     const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), DEFAULT_FETCH_TIMEOUT_MS);
     try {
       const getResp = await fetch(safeUrl, {
         method: 'GET',
@@ -604,6 +624,7 @@ async function probeRemoteAttachmentMeta(
     } catch {
       // Ignore abort/probe failure and rely on metadata fallback
     } finally {
+      clearTimeout(timer);
       controller.abort();
     }
 
@@ -814,12 +835,21 @@ export async function runCrawlPipeline(
   const existingSourceUrls = new Set(existingDocs.map((d) => d.sourceUrl));
 
   const discoveredItems: DiscoveredGuidelineFile[] = [];
+  const MAX_OUTBOUND_FETCHES = 42;
+  let outboundFetches = 0;
+  let budgetExhausted = false;
 
   for (const agency of targetAgencies) {
+    if (budgetExhausted) break;
     const agencyItems: DiscoveredGuidelineFile[] = [];
     const seenUrls = new Set<string>();
 
     for (const boardUrl of agency.boardUrls) {
+      if (outboundFetches >= MAX_OUTBOUND_FETCHES) {
+        budgetExhausted = true;
+        break;
+      }
+
       let safeBoard: string;
       try {
         safeBoard = assertPublicUrl(boardUrl);
@@ -833,7 +863,8 @@ export async function runCrawlPipeline(
       const boardName = `${agency.name} 공개 자료실`;
       let listHtml = '';
       try {
-        const resp = await fetch(safeBoard, {
+        outboundFetches += 1;
+        const resp = await fetchWithTimeout(safeBoard, {
           redirect: 'follow',
           headers: { 'User-Agent': CRAWLER_USER_AGENT },
         });
@@ -870,8 +901,13 @@ export async function runCrawlPipeline(
         );
         for (const post of posts) {
           if (agencyItems.length >= maxDocsPerAgency) break;
+          if (outboundFetches >= MAX_OUTBOUND_FETCHES) {
+            budgetExhausted = true;
+            break;
+          }
           try {
-            const detailResp = await fetch(post.url, {
+            outboundFetches += 1;
+            const detailResp = await fetchWithTimeout(post.url, {
               redirect: 'follow',
               headers: { 'User-Agent': CRAWLER_USER_AGENT },
             });
@@ -901,7 +937,7 @@ export async function runCrawlPipeline(
         }
       }
 
-      if (agencyItems.length >= maxDocsPerAgency) break;
+      if (budgetExhausted || agencyItems.length >= maxDocsPerAgency) break;
     }
 
     discoveredItems.push(...agencyItems.slice(0, maxDocsPerAgency));
@@ -915,9 +951,14 @@ export async function runCrawlPipeline(
       skippedDup += 1;
       continue;
     }
+    if (outboundFetches + 2 > MAX_OUTBOUND_FETCHES) {
+      budgetExhausted = true;
+      break;
+    }
 
     let meta;
     try {
+      outboundFetches += 2;
       meta = await probeRemoteAttachmentMeta(item);
     } catch (err) {
       if (err instanceof SecurityPolicyError) {
@@ -995,79 +1036,104 @@ export async function runCrawlPipeline(
 
   const openGoKrKey = (env.OPEN_GO_KR_API_KEY ?? '').trim();
   if (includeOpenGoKr && openGoKrKey) {
-    try {
-      const apiEndpoint =
-        'https://apis.data.go.kr/1741000/OrginlInfoListService/getOrginlInfoList';
-      assertPublicUrl(apiEndpoint);
-      const url = new URL(apiEndpoint);
-      url.searchParams.set('serviceKey', openGoKrKey);
-      url.searchParams.set('pageNo', '1');
-      url.searchParams.set('numOfRows', '10');
-      url.searchParams.set('infoSj', '교육 지침');
-      const apiResp = await fetch(url.toString(), {
-        headers: { 'User-Agent': CRAWLER_USER_AGENT },
-      });
-      if (apiResp.ok) {
-        const xmlText = await apiResp.text();
-        const disclosures = parseOpenGoKrXml(xmlText);
-        for (const disc of disclosures) {
-          const discHash = await sha256HexShort(disc.title, 8);
-          if (existingHashes.has(discHash)) {
-            skippedDup += 1;
-            continue;
+    if (outboundFetches >= MAX_OUTBOUND_FETCHES) {
+      budgetExhausted = true;
+    } else {
+      outboundFetches += 1;
+      try {
+        const apiEndpoint =
+          'https://apis.data.go.kr/1741000/OrginlInfoListService/getOrginlInfoList';
+        assertPublicUrl(apiEndpoint);
+        const url = new URL(apiEndpoint);
+        url.searchParams.set('serviceKey', openGoKrKey);
+        url.searchParams.set('pageNo', '1');
+        url.searchParams.set('numOfRows', '10');
+        url.searchParams.set('infoSj', '교육 지침');
+        const apiResp = await fetchWithTimeout(url.toString(), {
+          headers: { 'User-Agent': CRAWLER_USER_AGENT },
+        });
+        if (apiResp.ok) {
+          const xmlText = await apiResp.text();
+          if (
+            xmlText.includes('OpenAPI_ServiceResponse') ||
+            xmlText.includes('returnAuthMsg')
+          ) {
+            const authMsg =
+              readXmlTag(xmlText, 'returnAuthMsg') ||
+              readXmlTag(xmlText, 'errMsg');
+            const reasonCode = readXmlTag(xmlText, 'returnReasonCode');
+            if (authMsg) {
+              errors.push(
+                `open.go.kr API 오류${reasonCode ? ` (코드 ${reasonCode})` : ''}: ${authMsg}`
+              );
+            }
           }
-          const docId = `open-${disc.agencyId}-${discHash}`;
-          const category = classifyCategory(disc.title);
-          const parsedYear = Number(disc.publishedDate.slice(0, 4));
-          const year = Number.isFinite(parsedYear) && parsedYear > 2000 ? parsedYear : 2026;
-          const discDoc: GuidelineDocument = {
-            id: docId,
-            title: disc.title,
-            agencyId: disc.agencyId,
-            category,
-            year,
-            effectiveDate: disc.publishedDate,
-            status: 'active',
-            fileFormat: 'pdf',
-            fileName: disc.fileName,
-            fileSizeKB: 512,
-            pageCount: 1,
-            textExtracted: true,
-            pdfConverted: true,
-            extractionEngine: 'open.go.kr-metadata-api',
-            gcsPath: `d1://eduguide-db/open_go_kr/${docId}`,
-            pdfGcsPath:
-              disc.disclosureType === 'open_go_kr_full' && disc.attachmentUrl
-                ? disc.attachmentUrl
-                : null,
-            sha256Short: discHash,
-            collectedAt: `${formatKstTimestamp(new Date()).slice(0, 16)} KST`,
-            sourceChannel: disc.disclosureType,
-            sourceUrl: disc.attachmentUrl || disc.sourceUrl,
-            sourceBoardName: '정보공개포털(open.go.kr) > 원문정보 API',
-            summary: `${disc.institutionName} 공개 결재문서 (${disc.disclosureType})`,
-            tags: ['정보공개포털', 'open.go.kr', category],
-            sections: [
-              {
-                id: `${docId}-s1`,
-                clauseNumber: '원문정보',
-                title: disc.title,
-                page: 1,
-                content: `생산기관: ${disc.institutionName} · 공개구분: ${disc.disclosureType}`,
-              },
-            ],
-          };
-          await upsertGuideline(db, discDoc);
-          await applyLifecycleSuperseding(db, discDoc);
-          existingHashes.add(discHash);
-          ingested += 1;
+          const disclosures = parseOpenGoKrXml(xmlText);
+          for (const disc of disclosures) {
+            const discHash = await sha256HexShort(disc.title, 8);
+            if (existingHashes.has(discHash)) {
+              skippedDup += 1;
+              continue;
+            }
+            const docId = `open-${disc.agencyId}-${discHash}`;
+            const category = classifyCategory(disc.title);
+            const parsedYear = Number(disc.publishedDate.slice(0, 4));
+            const year = Number.isFinite(parsedYear) && parsedYear > 2000 ? parsedYear : 2026;
+            const discDoc: GuidelineDocument = {
+              id: docId,
+              title: disc.title,
+              agencyId: disc.agencyId,
+              category,
+              year,
+              effectiveDate: disc.publishedDate,
+              status: 'active',
+              fileFormat: 'pdf',
+              fileName: disc.fileName,
+              fileSizeKB: 512,
+              pageCount: 1,
+              textExtracted: true,
+              pdfConverted: true,
+              extractionEngine: 'open.go.kr-metadata-api',
+              gcsPath: `d1://eduguide-db/open_go_kr/${docId}`,
+              pdfGcsPath:
+                disc.disclosureType === 'open_go_kr_full' && disc.attachmentUrl
+                  ? disc.attachmentUrl
+                  : null,
+              sha256Short: discHash,
+              collectedAt: `${formatKstTimestamp(new Date()).slice(0, 16)} KST`,
+              sourceChannel: disc.disclosureType,
+              sourceUrl: disc.attachmentUrl || disc.sourceUrl,
+              sourceBoardName: '정보공개포털(open.go.kr) > 원문정보 API',
+              summary: `${disc.institutionName} 공개 결재문서 (${disc.disclosureType})`,
+              tags: ['정보공개포털', 'open.go.kr', category],
+              sections: [
+                {
+                  id: `${docId}-s1`,
+                  clauseNumber: '원문정보',
+                  title: disc.title,
+                  page: 1,
+                  content: `생산기관: ${disc.institutionName} · 공개구분: ${disc.disclosureType}`,
+                },
+              ],
+            };
+            await upsertGuideline(db, discDoc);
+            await applyLifecycleSuperseding(db, discDoc);
+            existingHashes.add(discHash);
+            ingested += 1;
+          }
+        } else {
+          errors.push(`open.go.kr API HTTP ${apiResp.status}`);
         }
+      } catch (err) {
+        errors.push(
+          `open.go.kr API 호출 실패: ${err instanceof Error ? err.message : String(err)}`
+        );
       }
-    } catch (err) {
-      errors.push(
-        `open.go.kr API 호출 실패: ${err instanceof Error ? err.message : String(err)}`
-      );
     }
+  }
+
+  if (budgetExhausted) {
+    errors.push('Workers 서브요청 한도 보호를 위해 이번 배치 수집을 안전 종료했습니다.');
   }
 
   const finished = new Date();

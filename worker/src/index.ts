@@ -9,6 +9,7 @@ import type {
 } from '../../web/src/types/guideline';
 import { buildSignedTxtContent, filterAndRankGuidelines } from '../../web/src/utils/search';
 import { runCrawlPipeline } from './crawler';
+import { AGENCIES_WITH_BOARDS } from './data/agencyBoards';
 import {
   getBatchSummary,
   getGuidelineById,
@@ -396,15 +397,29 @@ export default {
     env: Env,
     ctx: ExecutionContext
   ): Promise<void> {
+    const batchSize = 6;
+    const totalSlices = Math.max(
+      1,
+      Math.ceil(AGENCIES_WITH_BOARDS.length / batchSize)
+    );
+    const sliceIdx = Math.floor(Date.now() / (7 * 86400_000)) % totalSlices;
+    const agencyIds = AGENCIES_WITH_BOARDS.slice(
+      sliceIdx * batchSize,
+      (sliceIdx + 1) * batchSize
+    ).map((a) => a.id);
+
     ctx.waitUntil(
       runCrawlPipeline(env.DB, env, {
         dryRun: false,
-        maxDocsPerAgency: 1,
-        includeOpenGoKr: true,
+        agencyIds,
+        maxDocsPerAgency: 2,
+        includeOpenGoKr: sliceIdx === 0,
       }).then((res) => {
         console.log(
           JSON.stringify({
             message: 'scheduled_crawl_completed',
+            sliceIdx,
+            agencyIds,
             batchId: res.batchId,
             ingested: res.documentsIngested,
             errors: res.errors.length,

@@ -41,6 +41,10 @@ describe('national law three-tier integration', () => {
     const carryoverBasis = findLegalBasisForQuery('이월금', MOCK_LAW_BUNDLES);
     expect(carryoverBasis.length).toBeGreaterThan(0);
     expect(carryoverBasis[0].lawName).toContain('초·중등교육법');
+
+    const normalizedMatches = searchLawRows(MOCK_LAW_BUNDLES, '초중등교육법');
+    expect(normalizedMatches.length).toBeGreaterThan(0);
+    expect(normalizedMatches[0].bundle.id).toBe('law-elementary-secondary');
   });
 
   it('exports UTF-8 BOM CSV for three-tier law comparison including ordinances', () => {

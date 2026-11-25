@@ -48,17 +48,52 @@ Write-Host ''
 
 $secureToken = Read-Host -Prompt 'CLOUDFLARE_API_TOKEN (입력값은 화면에 표시되지 않습니다)' -AsSecureString
 $plainToken = Convert-SecureStringToPlainText -SecureValue $secureToken
-if ([string]::IsNullOrWhiteSpace($plainToken)) {
-    throw 'CLOUDFLARE_API_TOKEN 입력이 비어 있어 중단합니다.'
+
+$cleanToken = ($plainToken -replace '[\r\n]+', '').Trim()
+if ($cleanToken.Length -ge 2 -and (($cleanToken.StartsWith('"') -and $cleanToken.EndsWith('"')) -or ($cleanToken.StartsWith("'") -and $cleanToken.EndsWith("'")))) {
+    $cleanToken = $cleanToken.Substring(1, $cleanToken.Length - 2).Trim()
+}
+$cleanToken = ($cleanToken -replace '^(?i)bearer\s+', '').Trim()
+$plainToken = $null
+
+if ([string]::IsNullOrWhiteSpace($cleanToken) -or ($cleanToken -notmatch '^[\x21-\x7E]+$')) {
+    throw 'CLOUDFLARE_API_TOKEN 형식이 올바르지 않습니다(빈 값, 공백 또는 비-ASCII 문자 포함). 토큰 원문만 다시 입력해 주세요.'
 }
 
-$plainToken.Trim() | & gh secret set CLOUDFLARE_API_TOKEN --repo $Repo
+Write-Host '  -> Cloudflare 토큰 유효성 및 D1 권한 사전 검증 중...' -ForegroundColor Gray
+$cfHeaders = @{ Authorization = "Bearer $cleanToken" }
+try {
+    $verifyResp = Invoke-RestMethod -Method Get -Uri 'https://api.cloudflare.com/client/v4/user/tokens/verify' -Headers $cfHeaders -TimeoutSec 10
+    if (-not $verifyResp.success -or $verifyResp.result.status -ne 'active') {
+        $cleanToken = $null
+        throw "Cloudflare 토큰 검증에 실패했습니다 (status=$($verifyResp.result.status))."
+    }
+}
+catch {
+    $cleanToken = $null
+    throw "Cloudflare 토큰(/user/tokens/verify) 검증 실패: $($_.Exception.Message)`n토큰 문자열 전체가 정확히 복사되었는지 확인해 주세요."
+}
+
+try {
+    $d1Resp = Invoke-RestMethod -Method Get -Uri "https://api.cloudflare.com/client/v4/accounts/$AccountId/d1/database/839405e9-1033-4012-8491-e1d7892f24b8" -Headers $cfHeaders -TimeoutSec 10
+    if (-not $d1Resp.success) {
+        $cleanToken = $null
+        throw 'Cloudflare 계정 D1 조회 응답이 success=false입니다.'
+    }
+}
+catch {
+    $cleanToken = $null
+    throw "Cloudflare D1 권한 확인 실패 ($AccountId): $($_.Exception.Message)`n토큰에 다음 3가지 권한이 모두 포함되어 있는지 확인해 주세요:`n  - Account · Workers Scripts · Edit`n  - Account · D1 · Edit`n  - Account · Account Settings · Read"
+}
+
+& gh secret set CLOUDFLARE_API_TOKEN --repo $Repo --body $cleanToken
 $tokenExitCode = $LASTEXITCODE
-$plainToken = $null
+$cleanToken = $null
+$cfHeaders = $null
 if ($tokenExitCode -ne 0) {
     throw 'CLOUDFLARE_API_TOKEN 등록에 실패했습니다.'
 }
-Write-Host '  -> CLOUDFLARE_API_TOKEN 등록 완료' -ForegroundColor Green
+Write-Host '  -> CLOUDFLARE_API_TOKEN 검증 및 등록 완료' -ForegroundColor Green
 Write-Host ''
 
 # 배포 워크플로 즉시 실행 여부 확인

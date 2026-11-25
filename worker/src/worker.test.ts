@@ -148,7 +148,7 @@ function makeTestEnv(overrides: Partial<Env> = {}): Env {
       fetch: async () => new Response('<html>SPA</html>', { status: 200 }),
     } as unknown as Fetcher,
     WEBAPP_PUBLIC_URL: 'https://eduguide-kr.nomark0417.workers.dev',
-    GEMINI_MODEL: 'gemini-2.5-flash',
+    GEMINI_MODEL: 'gemini-3.6-flash',
     LAW_CACHE_TTL_SECONDS: '3600',
     GEMINI_API_KEY: '',
     GEMINI_FILE_SEARCH_STORE_NAME: '',
@@ -295,6 +295,18 @@ describe('Worker HTTP routes with memory D1', () => {
     expect(lawJson.sourceMode).toBe('seed');
     expect(lawJson.items.length).toBeGreaterThan(0);
 
+    const normalizedLawResp = await worker.fetch(
+      new Request('https://worker.test/api/laws/search?query=' + encodeURIComponent('초중등교육법') + '&target=law'),
+      env,
+      dummyCtx
+    );
+    expect(normalizedLawResp.status).toBe(200);
+    const normalizedLawJson = (await normalizedLawResp.json()) as {
+      items: Array<{ matchedBundleId: string | null }>;
+    };
+    expect(normalizedLawJson.items.length).toBeGreaterThan(0);
+    expect(normalizedLawJson.items[0].matchedBundleId).toBe('law-elementary-secondary');
+
     const crawlDenied = await worker.fetch(
       new Request('https://worker.test/api/crawl/run', {
         method: 'POST',
@@ -355,5 +367,59 @@ describe('Worker HTTP routes with memory D1', () => {
     const tgJson = (await tgOk.json()) as { ok: boolean; type: string };
     expect(tgJson.ok).toBe(true);
     expect(tgJson.type).toBe('message');
+  });
+
+  it('falls back through Gemini candidate models when primary model returns 503', async () => {
+    const originalFetch = globalThis.fetch;
+    const calledModels: string[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      if (urlStr.includes('gemini-3.6-flash:generateContent')) {
+        calledModels.push('gemini-3.6-flash');
+        return new Response(
+          JSON.stringify({ error: { code: 503, status: 'UNAVAILABLE' } }),
+          { status: 503, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('gemini-3.5-flash:generateContent')) {
+        calledModels.push('gemini-3.5-flash');
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { text: '명시이월·사고이월 잔액은 교육청 기준에 따라 정산 반납합니다.' },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${urlStr}`);
+    }) as typeof fetch;
+
+    try {
+      const env = makeTestEnv({ GEMINI_API_KEY: 'test-gemini-key' });
+      const resp = await worker.fetch(
+        new Request('https://worker.test/api/rag/ask', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: '학교회계 이월금' }),
+        }),
+        env,
+        dummyCtx
+      );
+      expect(resp.status).toBe(200);
+      const data = (await resp.json()) as { engineLabel: string; summary: string };
+      expect(calledModels).toEqual(['gemini-3.6-flash', 'gemini-3.5-flash']);
+      expect(data.engineLabel).toBe('Gemini (gemini-3.5-flash) · Cloudflare D1 RAG');
+      expect(data.summary).toContain('명시이월·사고이월');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

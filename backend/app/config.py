@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     firestore_collection: str = "guidelines_v1"
 
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.6-flash"
     gemini_file_search_store_name: str = ""
 
     law_api_oc: str = ""
