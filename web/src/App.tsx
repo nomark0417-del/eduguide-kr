@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  RefreshCw,
   RotateCcw,
   SearchX,
   X,
@@ -15,6 +16,10 @@ import { Header, type ConnectionMode } from './components/Header';
 import { LawThreeTierView } from './components/LawThreeTierView';
 import { PortalDirectoryCard } from './components/PortalDirectoryCard';
 import { PreviewModal, type PreviewModalTab } from './components/PreviewModal';
+import {
+  RealtimeCrawlModal,
+  type RealtimeCrawlStartOptions,
+} from './components/RealtimeCrawlModal';
 import { SearchBarAndRag } from './components/SearchBarAndRag';
 import { TelegramSimulator } from './components/TelegramSimulator';
 import { AGENCIES, getAgencyById, SOURCE_CHANNEL_LABELS } from './data/agencies';
@@ -25,6 +30,7 @@ import type {
   AppTab,
   BackendHealthResponse,
   CrawlBatchSummary,
+  CrawlIngestedDocSummary,
   CrawlRunRequest,
   GuidelineDocument,
   LawBundle,
@@ -205,6 +211,13 @@ export function App() {
   const [isCrawling, setIsCrawling] = useState(false);
   const [crawlProgress, setCrawlProgress] = useState<string | null>(null);
   const [lastCrawlSummary, setLastCrawlSummary] = useState<string | null>(null);
+  const [realtimeModalOpen, setRealtimeModalOpen] = useState(false);
+  const [crawlPercent, setCrawlPercent] = useState(0);
+  const [crawlLogs, setCrawlLogs] = useState<string[]>([]);
+  const [newlyIngestedDocs, setNewlyIngestedDocs] = useState<
+    CrawlIngestedDocSummary[]
+  >([]);
+  const crawlAbortRef = useRef(false);
 
   const [compareIds, setCompareIds] = useState<string[]>([]);
   const [bookmarkedIds, setBookmarkedIds] = useState<string[]>(() =>
@@ -570,6 +583,146 @@ export function App() {
     }
   };
 
+  const handleRealtimeCrawl = async (options: RealtimeCrawlStartOptions) => {
+    if (isCrawling) return;
+    if (connectionMode !== 'api_live') {
+      setToastMessage('백엔드에 연결된 상태에서만 실시간 수집을 실행할 수 있습니다.');
+      return;
+    }
+
+    const targetIds =
+      options.mode === 'all_18'
+        ? AGENCIES.map((a) => a.id)
+        : Array.from(new Set(options.agencyIds ?? []));
+    if (targetIds.length === 0) return;
+
+    const chunkSize = 3;
+    const chunks: string[][] = [];
+    for (let i = 0; i < targetIds.length; i += chunkSize) {
+      chunks.push(targetIds.slice(i, i + chunkSize));
+    }
+
+    crawlAbortRef.current = false;
+    setIsCrawling(true);
+    setLastCrawlSummary(null);
+    setNewlyIngestedDocs([]);
+    setCrawlLogs([]);
+    setCrawlPercent(0);
+
+    let totalDiscovered = 0;
+    let totalIngested = 0;
+    let totalSkipped = 0;
+    let totalErrors = 0;
+    let cooldownBatches = 0;
+    let processedBatches = 0;
+    let stoppedByUser = false;
+    const collected: CrawlIngestedDocSummary[] = [];
+
+    const pushLog = (line: string) => setCrawlLogs((prev) => [...prev, line]);
+    const refreshData = async () => {
+      const [docs, filtered, summary] = await Promise.all([
+        guidelineService.getAllGuidelines(),
+        guidelineService.listGuidelines(filters),
+        guidelineService.getBatchSummary(),
+      ]);
+      if (docs.length > 0) setAllDocs(docs);
+      setFilteredDocs(filtered);
+      if (summary) setBatchSummary(summary);
+    };
+
+    try {
+      for (let idx = 0; idx < chunks.length; idx += 1) {
+        if (crawlAbortRef.current) {
+          stoppedByUser = true;
+          break;
+        }
+        const slice = chunks[idx];
+        const names = slice.map((id) => getAgencyById(id).shortName).join('·');
+        setCrawlProgress(
+          `배치 ${idx + 1}/${chunks.length} (${names}) 수집 중 · 누적 신규 ${totalIngested}건`
+        );
+
+        try {
+          const res = await guidelineService.triggerRealtimeCrawl({
+            agencyIds: slice,
+            maxDocsPerAgency: options.maxDocsPerAgency ?? 2,
+          });
+          if (!res) {
+            setToastMessage('로컬 목업 모드에서는 실시간 수집을 실행할 수 없습니다.');
+            return;
+          }
+          processedBatches += 1;
+          totalDiscovered += res.documentsDiscovered;
+          totalIngested += res.documentsIngested;
+          totalSkipped += res.documentsSkippedDuplicate;
+          totalErrors += res.errors.length;
+          if (res.ingestedDocs?.length) {
+            collected.push(...res.ingestedDocs);
+            setNewlyIngestedDocs([...collected]);
+          }
+          pushLog(
+            `배치 ${idx + 1} (${names}): 발견 ${res.documentsDiscovered}건 · 신규 ${res.documentsIngested}건 · 기존 ${res.documentsSkippedDuplicate}건${
+              res.cooldownSkippedAgencies?.length
+                ? ` · 대기 중 기관 ${res.cooldownSkippedAgencies.length}곳 제외`
+                : ''
+            }`
+          );
+          if (res.documentsIngested > 0) {
+            await refreshData();
+          }
+        } catch (batchErr) {
+          const msg =
+            batchErr instanceof Error ? batchErr.message : '배치 수집 중 오류가 발생했습니다.';
+          if (msg.includes('(429)')) {
+            cooldownBatches += 1;
+            pushLog(`배치 ${idx + 1} (${names}): 최근 수집 직후라 건너뜀 (90초 대기)`);
+          } else {
+            totalErrors += 1;
+            pushLog(`배치 ${idx + 1} (${names}): ${msg}`);
+          }
+        }
+
+        setCrawlPercent(((idx + 1) / chunks.length) * 100);
+      }
+
+      await refreshData();
+
+      const errSuffix = totalErrors > 0 ? ` · 오류/지연 ${totalErrors}건` : '';
+      const coolSuffix =
+        cooldownBatches > 0 ? ` · 대기 시간 중 건너뛴 배치 ${cooldownBatches}개` : '';
+      const stopSuffix = stoppedByUser ? ' (사용자 중지)' : '';
+      const msg =
+        totalIngested > 0
+          ? `실시간 수집 완료${stopSuffix}: 신규 ${totalIngested}건 반영 · 확인 ${totalDiscovered}건 · 기존 ${totalSkipped}건 제외${errSuffix}${coolSuffix}`
+          : processedBatches > 0
+            ? `실시간 수집 완료${stopSuffix}: 최신 자료 ${totalDiscovered}건 확인 · 새로 추가할 자료 없음(모두 최신 상태)${errSuffix}${coolSuffix}`
+            : `실시간 수집이 실행되지 않았습니다${stopSuffix}${coolSuffix}`;
+      setLastCrawlSummary(msg);
+      setToastMessage(msg);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : '실시간 수집 중 오류가 발생했습니다.';
+      setLastCrawlSummary(msg);
+      setToastMessage(msg);
+    } finally {
+      setIsCrawling(false);
+      setCrawlProgress(null);
+    }
+  };
+
+  const handleQuickRealtimeUpdate = () => {
+    if (filters.agencyIds.length >= 1 && filters.agencyIds.length <= 3) {
+      setRealtimeModalOpen(true);
+      void handleRealtimeCrawl({
+        mode: 'agencies',
+        agencyIds: filters.agencyIds,
+        maxDocsPerAgency: 3,
+      });
+      return;
+    }
+    setRealtimeModalOpen(true);
+  };
+
   return (
     <div className="min-h-screen bg-[#F7F8FA] pb-24 text-slate-900">
       <Header
@@ -582,6 +735,8 @@ export function App() {
         connectionMode={connectionMode}
         backendHealth={backendHealth}
         onOpenTelegram={() => setTelegramOpen(true)}
+        isCrawling={isCrawling}
+        onOpenRealtimeCrawl={() => setRealtimeModalOpen(true)}
       />
 
       {/* Global Toast */}
@@ -663,7 +818,7 @@ export function App() {
                     {filteredDocs.length}
                   </span>
                   건
-                  {filters.activeOnly && (
+                {filters.activeOnly && (
                     <span className="ml-2 text-xs font-normal text-slate-500">
                       (폐지·구버전 자동 제외됨)
                     </span>
@@ -674,6 +829,16 @@ export function App() {
                     </span>
                   )}
                 </div>
+
+                <button
+                  type="button"
+                  onClick={handleQuickRealtimeUpdate}
+                  disabled={isCrawling}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#1B365D] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#1B365D] hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${isCrawling ? 'animate-spin' : ''}`} />
+                  {isCrawling ? '실시간 수집 중...' : '실시간 업데이트'}
+                </button>
 
                 {activeFilterCount > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -800,6 +965,7 @@ export function App() {
             crawlProgress={crawlProgress}
             lastCrawlSummary={lastCrawlSummary}
             onTriggerCrawl={handleTriggerCrawl}
+            onRealtimeCrawl={(opts) => void handleRealtimeCrawl(opts)}
             onToggleBookmark={handleToggleBookmark}
             onOpenPreview={(docId) => handleOpenPreview(docId)}
             onDownloadSigned={handleDownloadSigned}
@@ -856,6 +1022,26 @@ export function App() {
         onToggleCompare={handleToggleCompare}
         onToggleBookmark={handleToggleBookmark}
         onDownloadSigned={handleDownloadSigned}
+      />
+
+      <RealtimeCrawlModal
+        open={realtimeModalOpen}
+        onClose={() => setRealtimeModalOpen(false)}
+        connectionMode={connectionMode}
+        totalDocsCount={allDocs.length}
+        batchSummary={batchSummary}
+        selectedFilterAgencyIds={filters.agencyIds}
+        isCrawling={isCrawling}
+        crawlProgress={crawlProgress}
+        crawlPercent={crawlPercent}
+        crawlLogs={crawlLogs}
+        newlyIngestedDocs={newlyIngestedDocs}
+        lastCrawlSummary={lastCrawlSummary}
+        onStartCrawl={(opts) => void handleRealtimeCrawl(opts)}
+        onStopCrawl={() => {
+          crawlAbortRef.current = true;
+        }}
+        onOpenPreview={(docId) => handleOpenPreview(docId)}
       />
 
       <TelegramSimulator

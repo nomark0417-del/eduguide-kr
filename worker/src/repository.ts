@@ -268,3 +268,67 @@ export async function saveBatchSummary(
     .bind(summary.batchId, new Date().toISOString(), JSON.stringify(summary))
     .run();
 }
+
+export async function loadCrawlDedupIndex(
+  db: D1Database
+): Promise<{ existingHashes: Set<string>; existingSourceUrls: Set<string> }> {
+  await ensureSeeded(db);
+  const res = await db
+    .prepare(
+      `SELECT sha256_short, json_extract(doc_json, '$.sourceUrl') AS source_url
+       FROM guidelines`
+    )
+    .all<{ sha256_short: string | null; source_url: string | null }>();
+
+  const existingHashes = new Set<string>();
+  const existingSourceUrls = new Set<string>();
+  for (const row of res.results ?? []) {
+    if (row.sha256_short) existingHashes.add(row.sha256_short);
+    if (row.source_url) existingSourceUrls.add(row.source_url);
+  }
+  return { existingHashes, existingSourceUrls };
+}
+
+export async function countCoveredAgencies(db: D1Database): Promise<number> {
+  await ensureSeeded(db);
+  const row = await db
+    .prepare('SELECT COUNT(DISTINCT agency_id) AS cnt FROM guidelines')
+    .first<{ cnt: number }>();
+  return Number(row?.cnt ?? 0);
+}
+
+const REALTIME_COOLDOWN_KEY_PREFIX = 'realtime_crawl_cooldown:';
+
+export async function getRealtimeCooldownRemainingMs(
+  db: D1Database,
+  agencyId: string,
+  nowMs = Date.now()
+): Promise<number> {
+  const row = await db
+    .prepare('SELECT expires_at, payload_json FROM law_cache WHERE cache_key = ?')
+    .bind(`${REALTIME_COOLDOWN_KEY_PREFIX}${agencyId}`)
+    .first<{ expires_at: number; payload_json: string }>();
+  if (!row) return 0;
+  return Math.max(0, Number(row.expires_at) - nowMs);
+}
+
+export async function setRealtimeCooldown(
+  db: D1Database,
+  agencyId: string,
+  expiresAtMs: number
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO law_cache (cache_key, expires_at, payload_json)
+       VALUES (?, ?, ?)
+       ON CONFLICT(cache_key) DO UPDATE SET
+         expires_at = excluded.expires_at,
+         payload_json = excluded.payload_json`
+    )
+    .bind(
+      `${REALTIME_COOLDOWN_KEY_PREFIX}${agencyId}`,
+      expiresAtMs,
+      JSON.stringify({ agencyId, updatedAt: new Date().toISOString() })
+    )
+    .run();
+}

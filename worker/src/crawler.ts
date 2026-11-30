@@ -1,5 +1,6 @@
 import { getAgencyById } from '../../web/src/data/agencies';
 import type {
+  CrawlIngestedDocSummary,
   CrawlRunRequest,
   CrawlRunResponse,
   DocumentSection,
@@ -11,7 +12,8 @@ import type {
 import { AGENCIES_WITH_BOARDS } from './data/agencyBoards';
 import {
   applyLifecycleSuperseding,
-  loadAllGuidelines,
+  countCoveredAgencies,
+  loadCrawlDedupIndex,
   saveBatchSummary,
   upsertGuideline,
 } from './repository';
@@ -144,6 +146,31 @@ export function isSiteChromeNoise(textOrUrl: string): boolean {
 function stripChromeSections(html: string): string {
   return html.replace(/<(header|nav|footer|aside)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
 }
+
+export function extractPostBodyExcerpt(detailHtml: string): string {
+  if (!detailHtml) return '';
+  const cleaned = stripChromeSections(
+    detailHtml
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+  );
+
+  let region = cleaned;
+  const containerMatch = cleaned.match(
+    /<(div|section|td)\b[^>]*class="[^"]*(?:bbs_view|board_view|view_con|view_cont|con_box|ntt_cn|board_txt)[^"]*"[^>]*>([\s\S]*?)<\/\1>/i
+  );
+  if (containerMatch?.[2]) {
+    region = containerMatch[2];
+  } else {
+    const articleMatch = cleaned.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i);
+    if (articleMatch?.[1]) region = articleMatch[1];
+  }
+
+  const text = stripTags(region);
+  const hangulCount = (text.match(/[가-힣]/g) ?? []).length;
+  if (hangulCount < 20 || isSiteChromeNoise(text)) return '';
+  return text.slice(0, 280).trim();
+}
 const PREVIEW_URL_PATTERNS = [
   'synapviewer',
   '/synap/',
@@ -200,6 +227,7 @@ export interface DiscoveredGuidelineFile {
   sourceChannel: SourceChannel;
   year: number;
   effectiveDate: string;
+  postExcerpt?: string;
 }
 
 interface ParsedAnchor {
@@ -1193,9 +1221,8 @@ export async function runCrawlPipeline(
     };
   }
 
-  const existingDocs = await loadAllGuidelines(db);
-  const existingHashes = new Set(existingDocs.map((d) => d.sha256Short));
-  const existingSourceUrls = new Set(existingDocs.map((d) => d.sourceUrl));
+  const { existingHashes, existingSourceUrls } = await loadCrawlDedupIndex(db);
+  const ingestedDocs: CrawlIngestedDocSummary[] = [];
 
   const discoveredItems: DiscoveredGuidelineFile[] = [];
   const MAX_OUTBOUND_FETCHES = 42;
@@ -1292,6 +1319,7 @@ export async function runCrawlPipeline(
               continue;
             }
             const detailHtml = await detailResp.text();
+            const postExcerpt = extractPostBodyExcerpt(detailHtml);
             for (const att of extractAttachmentLinksFromDetailHtml(
               detailHtml,
               post.url,
@@ -1302,7 +1330,7 @@ export async function runCrawlPipeline(
             )) {
               if (!seenUrls.has(att.fileUrl)) {
                 seenUrls.add(att.fileUrl);
-                agencyItems.push(att);
+                agencyItems.push(postExcerpt ? { ...att, postExcerpt } : att);
               }
             }
           } catch (err) {
@@ -1366,13 +1394,16 @@ export async function runCrawlPipeline(
     const docId = `${item.agencyId}-${year}-${meta.shaShort}`;
     const collectedLabel = `${formatKstTimestamp(new Date()).slice(0, 16)} KST`;
 
+    const excerpt = item.postExcerpt?.trim() ?? '';
     const sections: DocumentSection[] = [
       {
         id: `${docId}-s1`,
         clauseNumber: '공개 원문 안내',
         title: item.title,
         page: 1,
-        content: `${agencyInfo.name} 공개 자료실(${item.boardName})에서 자동 색인된 ${year}년 ${category} 문서입니다. 원본 파일(${meta.fileName})은 보안 프록시 다운로드 및 PDF 뷰어 탭을 통해 바로 열람할 수 있습니다.`,
+        content: excerpt
+          ? `${excerpt}\n\n${agencyInfo.name} 공개 자료실(${item.boardName})에서 실시간 수집된 ${year}년 ${category} 문서입니다. 원본 파일(${meta.fileName})은 즉시 다운로드·PDF 뷰어로 열람할 수 있으며, 본문 전체 추출은 매일 자동 동기화에서 보강됩니다.`
+          : `${agencyInfo.name} 공개 자료실(${item.boardName})에서 자동 색인된 ${year}년 ${category} 문서입니다. 원본 파일(${meta.fileName})은 보안 프록시 다운로드 및 PDF 뷰어 탭을 통해 바로 열람할 수 있습니다.`,
       },
     ];
 
@@ -1404,7 +1435,9 @@ export async function runCrawlPipeline(
       sourceChannel: item.sourceChannel,
       sourceUrl: resolvedUrl,
       sourceBoardName: item.boardName,
-      summary: `${agencyInfo.shortName} 공개 자료실 수집 문서: ${item.title} (${meta.fileName})`,
+      summary: excerpt
+        ? `${agencyInfo.shortName} 실시간 수집 · ${excerpt.slice(0, 180)}`
+        : `${agencyInfo.shortName} 공개 자료실 수집 문서: ${item.title} (${meta.fileName})`,
       tags: [agencyInfo.shortName, category, meta.fileFormat.toUpperCase()],
       sections,
     };
@@ -1415,6 +1448,13 @@ export async function runCrawlPipeline(
     existingSourceUrls.add(item.fileUrl);
     existingSourceUrls.add(resolvedUrl);
     ingested += 1;
+    ingestedDocs.push({
+      id: docId,
+      agencyId: item.agencyId,
+      title: item.title,
+      fileFormat: meta.fileFormat,
+      year,
+    });
   }
 
   const openGoKrKey = (env.OPEN_GO_KR_API_KEY ?? '').trim();
@@ -1520,12 +1560,11 @@ export async function runCrawlPipeline(
   }
 
   const finished = new Date();
-  const allAfter = await loadAllGuidelines(db);
-  const coveredAgencies = new Set(allAfter.map((d) => d.agencyId)).size;
+  const coveredAgencies = await countCoveredAgencies(db);
 
   await saveBatchSummary(db, {
     batchId,
-    scheduledCron: '매일 03:00~03:20 (KST) · 전국 18개 기관 3배치 자동 수집',
+    scheduledCron: '매일 03:00~04:00 (KST) · 전국 18개 기관 자동 수집 + 앱 실시간 업데이트',
     lastRunAt: `${formatKstTimestamp(finished).slice(0, 16)} KST`,
     nextRunAt: computeNextDailyKst0300(finished),
     agenciesCovered: Math.max(coveredAgencies, targetAgencies.length),
@@ -1546,5 +1585,6 @@ export async function runCrawlPipeline(
     documentsSkippedDuplicate: skippedDup,
     blockedUrls,
     errors,
+    ingestedDocs,
   };
 }

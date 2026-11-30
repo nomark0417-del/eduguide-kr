@@ -229,6 +229,14 @@ export interface CrawlRunRequest {
   includeOpenGoKr?: boolean;
 }
 
+export interface CrawlIngestedDocSummary {
+  id: string;
+  agencyId: string;
+  title: string;
+  fileFormat: FileFormat;
+  year: number;
+}
+
 export interface CrawlRunResponse {
   batchId: string;
   dryRun: boolean;
@@ -240,6 +248,9 @@ export interface CrawlRunResponse {
   documentsSkippedDuplicate: number;
   blockedUrls: string[];
   errors: string[];
+  ingestedDocs?: CrawlIngestedDocSummary[];
+  cooldownSkippedAgencies?: string[];
+  cooldownSeconds?: number;
 }
 
 export interface TelegramBotReply {

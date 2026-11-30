@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   detectFormatFromHeaderBytes,
   extractAttachmentLinksFromDetailHtml,
+  extractPostBodyExcerpt,
   extractPostLinksFromHtml,
   parseContentDispositionFilename,
 } from './crawler';
@@ -76,6 +77,10 @@ function createMemoryD1(): D1Database {
         return makeStatement(sql, bound);
       },
       async first<T = unknown>() {
+        if (norm.startsWith('SELECT COUNT(DISTINCT agency_id) AS cnt FROM guidelines')) {
+          const agencies = new Set(Array.from(guidelines.values()).map((r) => r.agency_id));
+          return { cnt: agencies.size } as T;
+        }
         if (norm.startsWith('SELECT COUNT(*) AS cnt FROM guidelines')) {
           return { cnt: guidelines.size } as T;
         }
@@ -98,6 +103,18 @@ function createMemoryD1(): D1Database {
         return null as T;
       },
       async all<T = unknown>() {
+        if (norm.startsWith('SELECT sha256_short, json_extract(doc_json')) {
+          const rows = Array.from(guidelines.values()).map((row) => {
+            let sourceUrl: string | null = null;
+            try {
+              sourceUrl = (JSON.parse(row.doc_json) as { sourceUrl?: string }).sourceUrl ?? null;
+            } catch {
+              sourceUrl = null;
+            }
+            return { sha256_short: row.sha256_short, source_url: sourceUrl };
+          });
+          return { success: true, meta: emptyMeta, results: rows as T[] };
+        }
         if (norm.startsWith('SELECT id, json_extract(doc_json')) {
           const wanted = new Set(params.map((p) => String(p)));
           const matches: Array<{ id: string; source_url: string }> = [];
@@ -642,6 +659,95 @@ describe('Worker HTTP routes with memory D1', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it('serves tokenless /api/crawl/realtime with origin guard and per-agency cooldown while /api/crawl/run stays protected', async () => {
+    const env = makeTestEnv();
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      throw new Error('network disabled in test');
+    }) as typeof fetch;
+
+    const callRealtime = (body: unknown, origin?: string) =>
+      worker.fetch(
+        new Request('https://worker.test/api/crawl/realtime', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(origin ? { Origin: origin } : {}),
+          },
+          body: JSON.stringify(body),
+        }),
+        env,
+        dummyCtx
+      );
+
+    try {
+      const crossOrigin = await callRealtime(
+        { agencyIds: ['moe'] },
+        'https://evil.example.com'
+      );
+      expect(crossOrigin.status).toBe(403);
+
+      const first = await callRealtime(
+        { agencyIds: ['moe'], maxDocsPerAgency: 99 },
+        'https://worker.test'
+      );
+      expect(first.status).toBe(200);
+      const firstJson = (await first.json()) as {
+        dryRun: boolean;
+        agenciesProcessed: number;
+        cooldownSeconds: number;
+        cooldownSkippedAgencies: string[];
+        ingestedDocs: unknown[];
+      };
+      expect(firstJson.dryRun).toBe(false);
+      expect(firstJson.agenciesProcessed).toBe(1);
+      expect(firstJson.cooldownSeconds).toBe(90);
+      expect(firstJson.cooldownSkippedAgencies).toEqual([]);
+      expect(firstJson.ingestedDocs).toEqual([]);
+
+      const repeat = await callRealtime({ agencyIds: ['moe'] });
+      expect(repeat.status).toBe(429);
+      expect(Number(repeat.headers.get('Retry-After'))).toBeGreaterThan(0);
+
+      const mixed = await callRealtime({ agencyIds: ['moe', 'seoul'] });
+      expect(mixed.status).toBe(200);
+      const mixedJson = (await mixed.json()) as {
+        agenciesProcessed: number;
+        cooldownSkippedAgencies: string[];
+      };
+      expect(mixedJson.agenciesProcessed).toBe(1);
+      expect(mixedJson.cooldownSkippedAgencies).toEqual(['moe']);
+
+      const adminDenied = await worker.fetch(
+        new Request('https://worker.test/api/crawl/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dryRun: false }),
+        }),
+        env,
+        dummyCtx
+      );
+      expect(adminDenied.status).toBe(403);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('extracts a clean Korean post body excerpt and skips site chrome', () => {
+    const html = `
+      <header><a href="/x">누리집 가이드</a></header>
+      <div class="board_view">
+        <p>2026학년도 학교회계 예산편성 기본지침을 안내하오니 각급 학교에서는 업무에 참고하시기 바랍니다.</p>
+      </div>
+      <footer>개인정보처리방침 웹접근성 품질인증</footer>`;
+    const excerpt = extractPostBodyExcerpt(html);
+    expect(excerpt).toContain('학교회계 예산편성 기본지침');
+    expect(excerpt).not.toContain('누리집');
+    expect(excerpt).not.toContain('개인정보처리방침');
+
+    expect(extractPostBodyExcerpt('<div class="board_view">짧음</div>')).toBe('');
   });
 
   it('enforces X-Crawl-Token and public-URL policy on /api/admin/guidelines/bulk-upsert', async () => {

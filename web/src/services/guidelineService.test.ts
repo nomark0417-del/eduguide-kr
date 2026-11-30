@@ -178,4 +178,56 @@ describe('ApiGuidelineService', () => {
       '유효하지 않은 수집 실행 토큰입니다.'
     );
   });
+
+  it('sends tokenless POST /api/crawl/realtime and surfaces 429 cooldown detail', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            batchId: 'batch-rt',
+            dryRun: false,
+            startedAt: '2026-11-30T00:00:00',
+            finishedAt: '2026-11-30T00:00:01',
+            agenciesProcessed: 1,
+            documentsDiscovered: 3,
+            documentsIngested: 1,
+            documentsSkippedDuplicate: 2,
+            blockedUrls: [],
+            errors: [],
+            ingestedDocs: [
+              { id: 'moe-2026-abcd', agencyId: 'moe', title: '신규', fileFormat: 'pdf', year: 2026 },
+            ],
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ detail: '약 80초 후 다시 시도해 주세요.', retryAfterSeconds: 80 }),
+          { status: 429, statusText: 'Too Many Requests' }
+        )
+      );
+
+    vi.stubGlobal('fetch', fetchMock);
+    const service = new ApiGuidelineService('http://127.0.0.1:8000');
+
+    const ok = await service.triggerRealtimeCrawl({ agencyIds: ['moe'], maxDocsPerAgency: 2 });
+    expect(ok?.documentsIngested).toBe(1);
+    expect(ok?.ingestedDocs?.[0].id).toBe('moe-2026-abcd');
+    expect(String(fetchMock.mock.calls[0][0])).toBe(
+      'http://127.0.0.1:8000/api/crawl/realtime'
+    );
+    const init = fetchMock.mock.calls[0][1] as RequestInit;
+    expect(init.method).toBe('POST');
+    expect(init.headers).toEqual({ 'Content-Type': 'application/json' });
+    expect(JSON.parse(String(init.body))).toEqual({
+      agencyIds: ['moe'],
+      maxDocsPerAgency: 2,
+    });
+
+    await expect(service.triggerRealtimeCrawl({ agencyIds: ['moe'] })).rejects.toThrow(
+      '(429): 약 80초 후 다시 시도해 주세요.'
+    );
+  });
 });

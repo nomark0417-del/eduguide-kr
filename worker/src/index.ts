@@ -18,8 +18,10 @@ import {
   findGuidelineIdsBySourceUrls,
   getBatchSummary,
   getGuidelineById,
+  getRealtimeCooldownRemainingMs,
   loadAllGuidelines,
   saveBatchSummary,
+  setRealtimeCooldown,
   upsertGuideline,
 } from './repository';
 import {
@@ -43,6 +45,26 @@ export type WorkerEnv = Env & {
 const UPSTREAM_PROXY_TIMEOUT_MS = 7000;
 const MAX_R2_UPLOAD_BYTES = 25 * 1024 * 1024;
 const SCHEDULED_BATCH_SIZE = 6;
+const REALTIME_CRAWL_COOLDOWN_MS = 90_000;
+const REALTIME_MAX_AGENCIES = 3;
+
+function isAllowedRealtimeOrigin(
+  request: Request,
+  url: URL,
+  env: WorkerEnv
+): boolean {
+  const origin = (request.headers.get('Origin') ?? '').trim();
+  if (!origin) return true;
+  if (origin === url.origin) return true;
+  try {
+    if (env.WEBAPP_PUBLIC_URL && origin === new URL(env.WEBAPP_PUBLIC_URL).origin) {
+      return true;
+    }
+  } catch {
+    // Ignore malformed WEBAPP_PUBLIC_URL
+  }
+  return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin);
+}
 const SCHEDULED_CRON_SLICES: Record<string, number> = {
   '0 18 * * *': 0,
   '10 18 * * *': 1,
@@ -452,6 +474,83 @@ async function handleApiRequest(
   if (path === '/api/batch/summary' && method === 'GET') {
     const summary = await getBatchSummary(env.DB);
     return jsonResponse(summary);
+  }
+
+  if (path === '/api/crawl/realtime' && method === 'POST') {
+    if (!isAllowedRealtimeOrigin(request, url, env)) {
+      return jsonResponse({ detail: '허용되지 않은 요청 출처(Origin)입니다.' }, 403);
+    }
+
+    const body = (await request.json().catch(() => ({}))) as {
+      agencyIds?: unknown;
+      maxDocsPerAgency?: unknown;
+    };
+
+    const validIds = new Set(AGENCIES_WITH_BOARDS.map((a) => a.id));
+    const requestedIds = Array.isArray(body.agencyIds)
+      ? Array.from(
+          new Set(
+            body.agencyIds
+              .filter((x): x is string => typeof x === 'string')
+              .map((x) => x.trim())
+              .filter((x) => validIds.has(x))
+          )
+        )
+      : [];
+    const agencyIds = (requestedIds.length > 0
+      ? requestedIds
+      : ['moe', 'seoul', 'busan']
+    ).slice(0, REALTIME_MAX_AGENCIES);
+    const maxDocsPerAgency = Math.min(
+      3,
+      Math.max(1, Number(body.maxDocsPerAgency) || 2)
+    );
+
+    const nowMs = Date.now();
+    const runnableIds: string[] = [];
+    const cooldownSkippedAgencies: string[] = [];
+    let maxRetryAfterSec = 0;
+    for (const agencyId of agencyIds) {
+      const remainingMs = await getRealtimeCooldownRemainingMs(
+        env.DB,
+        agencyId,
+        nowMs
+      );
+      if (remainingMs > 0) {
+        cooldownSkippedAgencies.push(agencyId);
+        maxRetryAfterSec = Math.max(maxRetryAfterSec, Math.ceil(remainingMs / 1000));
+      } else {
+        runnableIds.push(agencyId);
+      }
+    }
+
+    if (runnableIds.length === 0) {
+      return jsonResponse(
+        {
+          detail: `선택한 기관은 방금 실시간 수집을 완료했습니다. 약 ${maxRetryAfterSec}초 후 다시 시도해 주세요.`,
+          retryAfterSeconds: maxRetryAfterSec,
+          cooldownAgencyIds: cooldownSkippedAgencies,
+        },
+        429,
+        { 'Retry-After': String(maxRetryAfterSec) }
+      );
+    }
+
+    for (const agencyId of runnableIds) {
+      await setRealtimeCooldown(env.DB, agencyId, nowMs + REALTIME_CRAWL_COOLDOWN_MS);
+    }
+
+    const result = await runCrawlPipeline(env.DB, env, {
+      dryRun: false,
+      agencyIds: runnableIds,
+      maxDocsPerAgency,
+      includeOpenGoKr: false,
+    });
+    return jsonResponse({
+      ...result,
+      cooldownSkippedAgencies,
+      cooldownSeconds: Math.round(REALTIME_CRAWL_COOLDOWN_MS / 1000),
+    });
   }
 
   if (path === '/api/crawl/run' && method === 'POST') {

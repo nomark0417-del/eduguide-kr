@@ -4,6 +4,7 @@ import {
   FolderArchive,
   GitCompare,
   MessageSquareText,
+  RefreshCw,
   Scale,
   Search,
   ShieldCheck,
@@ -22,6 +23,8 @@ interface HeaderProps {
   connectionMode: ConnectionMode;
   backendHealth?: BackendHealthResponse | null;
   onOpenTelegram: () => void;
+  isCrawling?: boolean;
+  onOpenRealtimeCrawl?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -34,6 +37,8 @@ export const Header: React.FC<HeaderProps> = ({
   connectionMode,
   backendHealth,
   onOpenTelegram,
+  isCrawling = false,
+  onOpenRealtimeCrawl,
 }) => {
   const tabs: Array<{
     id: AppTab;
@@ -137,6 +142,19 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
           </button>
 
+          {onOpenRealtimeCrawl && (
+            <button
+              type="button"
+              onClick={onOpenRealtimeCrawl}
+              className={`xl:hidden inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-colors shrink-0 ${
+                isCrawling ? 'bg-emerald-700' : 'bg-[#1B365D] hover:bg-[#24477a]'
+              }`}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isCrawling ? 'animate-spin' : ''}`} />
+              {isCrawling ? '수집 중' : '실시간 수집'}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onOpenTelegram}
@@ -185,14 +203,29 @@ export const Header: React.FC<HeaderProps> = ({
             })}
           </nav>
 
-          <button
-            type="button"
-            onClick={onOpenTelegram}
-            className="hidden xl:inline-flex items-center gap-1.5 rounded-xl bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-sky-700 transition-colors shrink-0"
-          >
-            <MessageSquareText className="h-4 w-4" />
-            <span>텔레그램 봇 체험</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {onOpenRealtimeCrawl && (
+              <button
+                type="button"
+                onClick={onOpenRealtimeCrawl}
+                className={`hidden xl:inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition-colors ${
+                  isCrawling ? 'bg-emerald-700' : 'bg-[#1B365D] hover:bg-[#24477a]'
+                }`}
+              >
+                <RefreshCw className={`h-4 w-4 ${isCrawling ? 'animate-spin' : ''}`} />
+                <span>{isCrawling ? '수집 중...' : '실시간 크롤링'}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onOpenTelegram}
+              className="hidden xl:inline-flex items-center gap-1.5 rounded-xl bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-sky-700 transition-colors shrink-0"
+            >
+              <MessageSquareText className="h-4 w-4" />
+              <span>텔레그램 봇 체험</span>
+            </button>
+          </div>
         </div>
       </div>
     </header>

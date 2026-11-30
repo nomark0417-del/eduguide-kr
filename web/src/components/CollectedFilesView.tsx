@@ -31,6 +31,7 @@ import {
   triggerBrowserDownload,
 } from '../utils/search';
 import type { ConnectionMode } from './Header';
+import type { RealtimeCrawlStartOptions } from './RealtimeCrawlModal';
 
 const CRAWL_TOKEN_SESSION_KEY = 'eduguide.crawlToken.session';
 
@@ -55,6 +56,7 @@ interface CollectedFilesViewProps {
     request: CrawlRunRequest,
     options?: { adminToken?: string; runAllBatched?: boolean }
   ) => void;
+  onRealtimeCrawl?: (options: RealtimeCrawlStartOptions) => void;
   onToggleBookmark: (docId: string) => void;
   onOpenPreview: (docId: string) => void;
   onDownloadSigned: (doc: GuidelineDocument) => void;
@@ -69,6 +71,7 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
   crawlProgress = null,
   lastCrawlSummary = null,
   onTriggerCrawl,
+  onRealtimeCrawl,
   onToggleBookmark,
   onOpenPreview,
   onDownloadSigned,
@@ -82,6 +85,7 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
   const [adminToken, setAdminToken] = useState<string>(() => loadSessionCrawlToken());
   const [crawlScope, setCrawlScope] = useState<string>('all_batched');
   const [tokenNotice, setTokenNotice] = useState<string | null>(null);
+  const [showAdvanced, setShowAdvanced] = useState(false);
 
   const handleTokenChange = (value: string) => {
     setAdminToken(value);
@@ -113,6 +117,24 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
   };
 
   const handleRunLiveCrawlClick = () => {
+    if (onRealtimeCrawl) {
+      if (crawlScope === 'all_batched') {
+        onRealtimeCrawl({ mode: 'all_18', maxDocsPerAgency: 2 });
+      } else if (crawlScope === 'sample_4') {
+        onRealtimeCrawl({
+          mode: 'agencies',
+          agencyIds: ['moe', 'seoul', 'busan', 'gyeongnam'],
+          maxDocsPerAgency: 2,
+        });
+      } else {
+        onRealtimeCrawl({
+          mode: 'agencies',
+          agencyIds: [crawlScope.replace(/^agency:/, '')],
+          maxDocsPerAgency: 3,
+        });
+      }
+      return;
+    }
     if (crawlScope === 'all_batched') {
       triggerWithTokenCheck({ dryRun: false, maxDocsPerAgency: 2 }, true);
       return;
@@ -315,24 +337,26 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
               </div>
               <div className="mt-0.5 text-[11px] text-slate-600">
                 {connectionMode === 'api_live'
-                  ? 'Cloudflare Workers 백엔드에 연결됨 · 관리자 토큰(CRAWL_ADMIN_TOKEN) 인증 후 18개 교육청 허용 도메인 점검(Dry-Run) 또는 즉시 수집을 실행할 수 있습니다.'
+                  ? 'Cloudflare Workers 백엔드에 연결됨 · 관리자 토큰 없이 버튼 한 번으로 최신 공개 자료를 즉시 받아올 수 있습니다. (관리자 토큰·Dry-Run은 고급 제어에서 사용)'
                   : 'Cloudflare Workers 백엔드 연결 시 실시간 공개 자료실 수집 및 보안 점검을 여기서 바로 실행할 수 있습니다.'}
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <div className="relative">
-                <KeyRound className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-                <input
-                  type="password"
-                  autoComplete="off"
-                  value={adminToken}
-                  onChange={(e) => handleTokenChange(e.target.value)}
-                  placeholder="CRAWL_ADMIN_TOKEN 입력"
-                  aria-label="관리자 수집 토큰"
-                  className="w-48 rounded-xl border border-slate-300 bg-white py-2 pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
-                />
-              </div>
+              {(showAdvanced || !onRealtimeCrawl) && (
+                <div className="relative">
+                  <KeyRound className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={adminToken}
+                    onChange={(e) => handleTokenChange(e.target.value)}
+                    placeholder="CRAWL_ADMIN_TOKEN 입력"
+                    aria-label="관리자 수집 토큰"
+                    className="w-48 rounded-xl border border-slate-300 bg-white py-2 pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+              )}
 
               <select
                 value={crawlScope}
@@ -350,15 +374,27 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
                 ))}
               </select>
 
-              <button
-                type="button"
-                disabled={connectionMode !== 'api_live' || isCrawling}
-                onClick={() => triggerWithTokenCheck({ dryRun: true }, false)}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
-                <span>공개 URL 보안 점검 (Dry-Run)</span>
-              </button>
+              {(showAdvanced || !onRealtimeCrawl) && (
+                <button
+                  type="button"
+                  disabled={connectionMode !== 'api_live' || isCrawling}
+                  onClick={() => triggerWithTokenCheck({ dryRun: true }, false)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+                  <span>공개 URL 보안 점검 (Dry-Run)</span>
+                </button>
+              )}
+
+              {onRealtimeCrawl && (
+                <button
+                  type="button"
+                  onClick={() => setShowAdvanced((v) => !v)}
+                  className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                >
+                  {showAdvanced ? '관리자 고급 제어 닫기' : '관리자 고급 제어 · Dry-Run'}
+                </button>
+              )}
 
               <button
                 type="button"
@@ -371,7 +407,13 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
                 ) : (
                   <Play className="h-3.5 w-3.5" />
                 )}
-                <span>{isCrawling ? '수집 파이프라인 실행 중...' : '지금 수집 실행'}</span>
+                <span>
+                  {isCrawling
+                    ? '수집 파이프라인 실행 중...'
+                    : onRealtimeCrawl
+                      ? '지금 실시간 수집 실행'
+                      : '지금 수집 실행'}
+                </span>
               </button>
             </div>
           </div>

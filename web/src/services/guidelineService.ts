@@ -39,6 +39,10 @@ export interface GuidelineService {
   requestSignedDownloadUrl(docId: string): Promise<SignedUrlResponse>;
   getPdfPreviewUrl(docId: string): string | null;
   triggerCrawl(request?: CrawlRunRequest, adminToken?: string): Promise<CrawlRunResponse | null>;
+  triggerRealtimeCrawl(request?: {
+    agencyIds?: string[];
+    maxDocsPerAgency?: number;
+  }): Promise<CrawlRunResponse | null>;
   askTelegramBot(query: string): Promise<TelegramBotReply>;
 }
 
@@ -154,6 +158,13 @@ export class MockGuidelineService implements GuidelineService {
     _request?: CrawlRunRequest,
     _adminToken?: string
   ): Promise<CrawlRunResponse | null> {
+    return null;
+  }
+
+  async triggerRealtimeCrawl(_request?: {
+    agencyIds?: string[];
+    maxDocsPerAgency?: number;
+  }): Promise<CrawlRunResponse | null> {
     return null;
   }
 
@@ -399,6 +410,27 @@ export class ApiGuidelineService implements GuidelineService {
         // Ignore invalid JSON error bodies
       }
       throw new Error(`수집 요청 실패 (${resp.status}): ${detail}`);
+    }
+    return (await resp.json()) as CrawlRunResponse;
+  }
+
+  async triggerRealtimeCrawl(
+    request: { agencyIds?: string[]; maxDocsPerAgency?: number } = {}
+  ): Promise<CrawlRunResponse> {
+    const resp = await fetch(`${this.baseUrl}/api/crawl/realtime`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    });
+    if (!resp.ok) {
+      let detail = resp.statusText;
+      try {
+        const errJson = (await resp.json()) as { detail?: string };
+        if (errJson?.detail) detail = errJson.detail;
+      } catch {
+        // Ignore invalid JSON error bodies
+      }
+      throw new Error(`실시간 수집 요청 실패 (${resp.status}): ${detail}`);
     }
     return (await resp.json()) as CrawlRunResponse;
   }
