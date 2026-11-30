@@ -268,6 +268,52 @@ async def _upload_binary_to_r2(
     return False, f"HTTP {resp.status_code}: {resp.text[:160]}"
 
 
+async def _post_bulk_upsert_with_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    admin_token: str,
+    payload: Dict[str, Any],
+    max_attempts: int = 3,
+    batch_label: str = "",
+) -> httpx.Response:
+    last_resp: Optional[httpx.Response] = None
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            resp = await client.post(
+                url,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Crawl-Token": admin_token,
+                },
+                json=payload,
+            )
+            if resp.status_code not in (429, 502, 503, 504):
+                return resp
+            last_resp = resp
+            if attempt < max_attempts:
+                wait_sec = 2**attempt
+                print(
+                    f"[재시도 대기] {batch_label} HTTP {resp.status_code} 응답으로 {wait_sec}초 후 재시도 ({attempt}/{max_attempts})",
+                    flush=True,
+                )
+                await asyncio.sleep(wait_sec)
+        except httpx.RequestError as exc:
+            last_exc = exc
+            if attempt < max_attempts:
+                wait_sec = 2**attempt
+                print(
+                    f"[재시도 대기] {batch_label} 네트워크 오류({exc})로 {wait_sec}초 후 재시도 ({attempt}/{max_attempts})",
+                    flush=True,
+                )
+                await asyncio.sleep(wait_sec)
+
+    if last_resp is not None:
+        return last_resp
+    assert last_exc is not None
+    raise last_exc
+
+
 async def run_bulk_sync(
     worker_url: str,
     agencies_arg: str,
@@ -535,13 +581,12 @@ async def run_bulk_sync(
                         by_alias=True, exclude_none=True
                     )
 
-                resp = await client.post(
+                resp = await _post_bulk_upsert_with_retry(
+                    client,
                     f"{base_url}/api/admin/guidelines/bulk-upsert",
-                    headers={
-                        "Content-Type": "application/json",
-                        "X-Crawl-Token": admin_token,
-                    },
-                    json=payload,
+                    admin_token,
+                    payload,
+                    batch_label=f"배치 {chunk_idx + 1}/{total_chunks}",
                 )
                 if resp.status_code != 200:
                     print(
@@ -663,9 +708,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--worker-url", default=DEFAULT_WORKER_URL)
     parser.add_argument("--agencies", default="all")
     parser.add_argument("--max-pages", type=int, default=3)
-    parser.add_argument("--max-docs-per-agency", type=int, default=12)
+    parser.add_argument("--max-docs-per-agency", type=int, default=15)
     parser.add_argument("--max-file-mb", type=int, default=25)
-    parser.add_argument("--batch-size", type=int, default=10)
+    parser.add_argument("--batch-size", type=int, default=5)
     parser.add_argument("--delay", type=float, default=0.2)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(

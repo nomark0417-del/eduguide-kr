@@ -142,17 +142,70 @@ export async function upsertGuideline(
   return doc;
 }
 
+export async function countGuidelines(db: D1Database): Promise<number> {
+  await ensureSeeded(db);
+  const row = await db
+    .prepare('SELECT COUNT(*) AS cnt FROM guidelines')
+    .first<{ cnt: number }>();
+  return Number(row?.cnt ?? 0);
+}
+
+export async function findGuidelineIdsBySourceUrls(
+  db: D1Database,
+  sourceUrls: string[]
+): Promise<Map<string, string>> {
+  await ensureSeeded(db);
+  const result = new Map<string, string>();
+  const uniqueUrls = Array.from(
+    new Set(sourceUrls.map((u) => u.trim()).filter(Boolean))
+  );
+  if (uniqueUrls.length === 0) return result;
+
+  const placeholders = uniqueUrls.map(() => '?').join(', ');
+  const res = await db
+    .prepare(
+      `SELECT id, json_extract(doc_json, '$.sourceUrl') AS source_url
+       FROM guidelines
+       WHERE json_extract(doc_json, '$.sourceUrl') IN (${placeholders})`
+    )
+    .bind(...uniqueUrls)
+    .all<{ id: string; source_url: string | null }>();
+
+  for (const row of res.results ?? []) {
+    if (row.source_url && row.id) {
+      result.set(row.source_url, row.id);
+    }
+  }
+  return result;
+}
+
 export async function applyLifecycleSuperseding(
   db: D1Database,
   newDoc: GuidelineDocument
 ): Promise<string[]> {
   if (newDoc.status !== 'active') return [];
 
-  const allDocs = await loadAllGuidelines(db);
+  const res = await db
+    .prepare(
+      `SELECT doc_json FROM guidelines
+       WHERE agency_id = ? AND category = ? AND status = 'active' AND year < ?`
+    )
+    .bind(newDoc.agencyId, newDoc.category, newDoc.year)
+    .all<{ doc_json: string }>();
+
+  const candidateDocs: GuidelineDocument[] = [];
+  for (const row of res.results ?? []) {
+    try {
+      candidateDocs.push(JSON.parse(row.doc_json) as GuidelineDocument);
+    } catch {
+      // Skip corrupted JSON row gracefully
+    }
+  }
+
   const newTokens = extractTitleCoreTokens(newDoc.title);
   const supersededIds: string[] = [];
 
-  for (const existing of allDocs) {
+  for (const existing of candidateDocs) {
     if (existing.id === newDoc.id || existing.status !== 'active') continue;
     if (existing.agencyId !== newDoc.agencyId) continue;
     if (existing.category !== newDoc.category) continue;

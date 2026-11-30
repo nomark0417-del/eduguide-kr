@@ -98,6 +98,27 @@ function createMemoryD1(): D1Database {
         return null as T;
       },
       async all<T = unknown>() {
+        if (norm.startsWith('SELECT id, json_extract(doc_json')) {
+          const wanted = new Set(params.map((p) => String(p)));
+          const matches: Array<{ id: string; source_url: string }> = [];
+          for (const row of guidelines.values()) {
+            try {
+              const parsed = JSON.parse(row.doc_json) as {
+                id?: string;
+                sourceUrl?: string;
+              };
+              if (parsed.sourceUrl && wanted.has(parsed.sourceUrl)) {
+                matches.push({
+                  id: parsed.id ?? row.id,
+                  source_url: parsed.sourceUrl,
+                });
+              }
+            } catch {
+              // ignore malformed JSON in mock
+            }
+          }
+          return { success: true, meta: emptyMeta, results: matches as T[] };
+        }
         if (norm.startsWith('SELECT doc_json FROM guidelines')) {
           const list = Array.from(guidelines.values())
             .sort((a, b) => b.year - a.year || b.updated_at.localeCompare(a.updated_at))

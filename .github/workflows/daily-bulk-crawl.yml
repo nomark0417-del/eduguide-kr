@@ -70,7 +70,7 @@ jobs:
             --agencies "$AGENCIES" \
             --max-pages "$MAX_PAGES" \
             --max-docs-per-agency "$MAX_DOCS" \
-            --batch-size 10
+            --batch-size 5
 
       - name: Verify live batch summary
         run: |

@@ -2,12 +2,13 @@
 param(
     [string]$Agencies = 'all',
     [int]$MaxPages = 3,
-    [int]$MaxDocsPerAgency = 12,
+    [int]$MaxDocsPerAgency = 15,
     [int]$MaxFileMb = 25,
-    [int]$BatchSize = 10,
+    [int]$BatchSize = 5,
     [string]$WorkerUrl = 'https://eduguide-kr.nomark0417.workers.dev',
     [switch]$DryRun,
-    [switch]$BackfillR2
+    [switch]$BackfillR2,
+    [switch]$ForceReextract
 )
 
 $ErrorActionPreference = 'Stop'
@@ -73,6 +74,9 @@ try {
     }
     if ($BackfillR2) {
         $cliArgs += '--backfill-r2'
+    }
+    if ($ForceReextract) {
+        $cliArgs += '--force-reextract'
     }
 
     & $PythonExe @cliArgs

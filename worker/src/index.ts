@@ -14,6 +14,8 @@ import { runCrawlPipeline } from './crawler';
 import { AGENCIES_WITH_BOARDS } from './data/agencyBoards';
 import {
   applyLifecycleSuperseding,
+  countGuidelines,
+  findGuidelineIdsBySourceUrls,
   getBatchSummary,
   getGuidelineById,
   loadAllGuidelines,
@@ -490,13 +492,23 @@ async function handleApiRequest(
       );
     }
 
-    const existingDocs = await loadAllGuidelines(env.DB);
-    const existingBySourceUrl = new Map<string, GuidelineDocument>();
-    for (const existing of existingDocs) {
-      if (existing.sourceUrl) {
-        existingBySourceUrl.set(existing.sourceUrl, existing);
+    const candidateSourceUrls: string[] = [];
+    for (const rawItem of body.documents) {
+      const candidate = (rawItem ?? {}) as Partial<GuidelineDocument>;
+      if (typeof candidate.sourceUrl === 'string' && candidate.sourceUrl.trim()) {
+        const rawUrl = candidate.sourceUrl.trim();
+        candidateSourceUrls.push(rawUrl);
+        try {
+          candidateSourceUrls.push(assertPublicUrl(rawUrl));
+        } catch {
+          // URL validation errors are collected per-document in rejected[] below
+        }
       }
     }
+    const existingIdBySourceUrl = await findGuidelineIdsBySourceUrls(
+      env.DB,
+      candidateSourceUrls
+    );
 
     let upserted = 0;
     let supersededCount = 0;
@@ -547,8 +559,8 @@ async function handleApiRequest(
         continue;
       }
 
-      const matchedExisting = existingBySourceUrl.get(safeSourceUrl);
-      const targetId = matchedExisting?.id || reqId;
+      const matchedExistingId = existingIdBySourceUrl.get(safeSourceUrl);
+      const targetId = matchedExistingId || reqId;
       const sanitizedSections = Array.isArray(candidate.sections)
         ? candidate.sections.slice(0, 12).map((sec, idx) => ({
             id:
@@ -578,7 +590,7 @@ async function handleApiRequest(
 
       await upsertGuideline(env.DB, sanitizedDoc);
       const superseded = await applyLifecycleSuperseding(env.DB, sanitizedDoc);
-      existingBySourceUrl.set(safeSourceUrl, sanitizedDoc);
+      existingIdBySourceUrl.set(safeSourceUrl, sanitizedDoc.id);
       upserted += 1;
       supersededCount += superseded.length;
     }
@@ -587,7 +599,7 @@ async function handleApiRequest(
       await saveBatchSummary(env.DB, body.batchSummary);
     }
 
-    const totalDocs = (await loadAllGuidelines(env.DB)).length;
+    const totalDocs = await countGuidelines(env.DB);
     return jsonResponse({ upserted, supersededCount, rejected, totalDocs });
   }
 
