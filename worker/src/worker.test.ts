@@ -1116,4 +1116,31 @@ describe('Worker HTTP routes with memory D1', () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it('filters out footer, header, WAQC, and privacy chrome links from detail HTML', () => {
+    const html = `
+      <html><body>
+        <header><a href="/upload/header.pdf">누리집 가이드.pdf</a></header>
+        <div class="board_view">
+          <a href="/comm/nttFileDownload.do?fileKey=real1" title="2026 학사운영 지침.hwpx 다운로드">2026 학사운영 지침.hwpx</a>
+          <a href="/comm/nttFileDownload.do?fileKey=waqc1">WAQC_품질인증서.pdf</a>
+          <a href="/comm/nttFileDownload.do?fileKey=priv1">개인정보처리방침.hwp</a>
+        </div>
+        <footer>
+          <a href="/upload/footer_cert.pdf">웹접근성 품질인증서.pdf</a>
+        </footer>
+      </body></html>
+    `;
+    const files = extractAttachmentLinksFromDetailHtml(
+      html,
+      'https://www.cbe.go.kr/cbe/na/ntt/selectNttInfo.do?mi=11456&bbsId=1770&nttSn=1',
+      'chungbuk',
+      '충북교육청 공개 자료실',
+      '2026 학사운영 지침',
+      10
+    );
+    expect(files).toHaveLength(1);
+    expect(files[0].fileUrl).toBe('https://www.cbe.go.kr/comm/nttFileDownload.do?fileKey=real1');
+    expect(files[0].fileName).toBe('2026 학사운영 지침.hwpx');
+  });
 });

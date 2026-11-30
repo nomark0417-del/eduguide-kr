@@ -43,6 +43,68 @@ def _sanitize_utf8(value: str) -> str:
     return re.sub(r"[\ud800-\udfff\x00]", "", value)
 
 
+def _clean_post_title_with_file(raw_title: str, file_name: str) -> str:
+    """Strip board badge prefixes and append a concise file differentiator if distinct from the title."""
+    cleaned = re.sub(r"^(?:\[?(?:NEW|공지|중요|필독)\]?\s+)+", "", raw_title, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return file_name
+
+    stem = Path(file_name).stem
+    stem_clean = re.sub(r"[_\-]+", " ", stem).strip()
+    stem_tokens = [
+        tok
+        for tok in re.findall(r"[가-힣A-Za-z0-9]{2,}", stem_clean)
+        if not re.fullmatch(r"20\d{2}|붙임\d*|별첨\d*|서식\d*|자료\d*", tok)
+    ]
+    title_compact = re.sub(r"\s+", "", cleaned).lower()
+    distinct = [
+        t
+        for t in stem_tokens
+        if t.lower() not in title_compact and re.search(r"[가-힣]{2,}", t)
+    ]
+    if distinct and len(stem_clean) >= 3:
+        suffix = stem_clean[:28].rstrip()
+        if len(stem_clean) > 28:
+            suffix = suffix + "…"
+        if suffix.lower() not in cleaned.lower():
+            return f"{cleaned} — {suffix}"
+    return cleaned
+
+
+def _build_clean_summary(clean_text: str, raw_sections: List[DocumentSection], fallback_title: str) -> str:
+    """Build an informative prose summary across clean lines, skipping cover/TOC dot noise."""
+    parts: List[str] = []
+    seen_parts: set[str] = set()
+    total_len = 0
+
+    for sec in raw_sections:
+        for line in sec.content.splitlines():
+            cand = re.sub(r"\s+", " ", line).strip()
+            if len(cand) < 10:
+                continue
+            if "…" in cand and len(re.sub(r"[\s…·.\-_0-9]+", "", cand)) < 18:
+                continue
+            if cand in seen_parts:
+                continue
+            seen_parts.add(cand)
+            parts.append(cand)
+            total_len += len(cand) + 1
+            if total_len >= 240:
+                return _sanitize_utf8(" ".join(parts))[:240]
+
+    if parts:
+        return _sanitize_utf8(" ".join(parts))[:240]
+
+    for line in clean_text.splitlines():
+        cand = re.sub(r"\s+", " ", line).strip()
+        if len(cand) >= 12 and "…" not in cand:
+            return _sanitize_utf8(cand)[:240]
+
+    summary_source = re.sub(r"\s+", " ", clean_text).strip()
+    return _sanitize_utf8(summary_source or fallback_title)[:240]
+
+
 def build_guideline_document_from_bytes(
     item: DiscoveredGuidelineFile,
     raw_bytes: bytes,
@@ -56,12 +118,11 @@ def build_guideline_document_from_bytes(
     if resolved_fmt not in {"hwpx", "hwp", "pdf"}:
         raise ValueError(f"지원하지 않는 문서 포맷입니다: {detected_fmt}")
 
-    safe_title = _sanitize_utf8(item.title or "")
     file_name = _sanitize_utf8(Path((detected_name or item.file_name).strip()).name)
     if not any(file_name.lower().endswith(ext) for ext in SUPPORTED_EXTENSIONS):
         file_name = f"{file_name.rstrip('.')}.{resolved_fmt}"
-    if not safe_title:
-        safe_title = file_name
+    raw_title = _sanitize_utf8(item.title or "") or file_name
+    safe_title = _clean_post_title_with_file(raw_title, file_name)
 
     try:
         extracted = extract_document_bytes(raw_bytes, resolved_fmt)
@@ -113,8 +174,23 @@ def build_guideline_document_from_bytes(
             )
             for sec in raw_sections[:10]
         ]
-        summary_source = re.sub(r"\s+", " ", clean_text).strip()
-        summary = _sanitize_utf8(summary_source)[:280]
+        summary = _build_clean_summary(clean_text, sections, safe_title)
+    elif extracted.engine == "pypdf-font-encoded-pdf":
+        fallback_msg = _sanitize_utf8(
+            "본 PDF는 인쇄용 특수 폰트 인코딩(ToUnicode 미포함)으로 제작되어 자동 텍스트 추출이 제한됩니다. "
+            "'2. PDF 변환본 미리보기' 탭 또는 '원본 다운로드'로 원문을 정상 열람하실 수 있습니다."
+        )
+        sections = [
+            DocumentSection(
+                id=f"{doc_id}-s1",
+                clauseNumber="PDF 원문 열람 안내",
+                title=safe_title,
+                page=1,
+                content=fallback_msg,
+                table=doc_tables[0] if doc_tables else None,
+            )
+        ]
+        summary = fallback_msg
     else:
         reason_note = f" (추출 제한: {extract_err})" if extract_err else ""
         fallback_msg = _sanitize_utf8(
@@ -131,7 +207,7 @@ def build_guideline_document_from_bytes(
                 table=doc_tables[0] if doc_tables else None,
             )
         ]
-        summary = fallback_msg[:280]
+        summary = fallback_msg[:240]
 
     now_kst = dt.datetime.now(KST_TZ)
     return GuidelineDocument(
@@ -204,6 +280,7 @@ async def run_bulk_sync(
     upgrade_metadata_only: bool = True,
     upload_r2: str = "auto",
     backfill_r2: bool = False,
+    force_reextract: bool = False,
 ) -> int:
     base_url = worker_url.rstrip("/")
     admin_token = os.environ.get("CRAWL_ADMIN_TOKEN", "").strip()
@@ -368,7 +445,10 @@ async def run_bulk_sync(
         existing_meta = existing_by_url.get(item.file_url)
         existing_id: Optional[str] = None
         if existing_meta:
-            if existing_meta["engine"] != "cf-workers-metadata-crawler":
+            if (
+                not force_reextract
+                and existing_meta["engine"] != "cf-workers-metadata-crawler"
+            ):
                 skipped_fulltext += 1
                 continue
             existing_id = existing_meta["id"]
@@ -605,6 +685,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="R2 활성화 시 기존 D1 문서의 원본 바이너리도 함께 다운로드해 R2에 백필합니다.",
     )
+    parser.add_argument(
+        "--force-reextract",
+        action="store_true",
+        help="이미 본문 추출이 완료된 문서도 최신 파서로 강제 재추출해 덮어씁니다.",
+    )
     return parser.parse_args(argv)
 
 
@@ -623,6 +708,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             upgrade_metadata_only=args.upgrade_metadata_only,
             upload_r2=args.upload_r2,
             backfill_r2=args.backfill_r2,
+            force_reextract=args.force_reextract,
         )
     )
 

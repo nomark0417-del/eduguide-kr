@@ -150,6 +150,9 @@ export const DocumentCard: React.FC<DocumentCardProps> = ({
             <HighlightText text={doc.title} query={query} />
           </h3>
         </button>
+        <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500">
+          {doc.fileName}
+        </div>
         <p className="mt-1.5 text-xs sm:text-sm leading-relaxed text-slate-600">
           <HighlightText text={doc.summary} query={query} />
         </p>

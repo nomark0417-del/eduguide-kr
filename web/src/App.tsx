@@ -13,6 +13,7 @@ import { DocumentCard } from './components/DocumentCard';
 import { FilterSidebar } from './components/FilterSidebar';
 import { Header, type ConnectionMode } from './components/Header';
 import { LawThreeTierView } from './components/LawThreeTierView';
+import { PortalDirectoryCard } from './components/PortalDirectoryCard';
 import { PreviewModal, type PreviewModalTab } from './components/PreviewModal';
 import { SearchBarAndRag } from './components/SearchBarAndRag';
 import { TelegramSimulator } from './components/TelegramSimulator';
@@ -729,6 +730,13 @@ export function App() {
                   </div>
                 )}
               </div>
+
+              <PortalDirectoryCard
+                totalIndexedCount={allDocs.length}
+                filteredCount={filteredDocs.length}
+                query={filters.query}
+                selectedAgencyIds={filters.agencyIds}
+              />
 
               {/* Document list */}
               {filteredDocs.length === 0 ? (

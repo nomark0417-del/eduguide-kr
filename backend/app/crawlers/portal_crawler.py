@@ -3,6 +3,7 @@ import datetime as dt
 import hashlib
 import io
 import logging
+import math
 import re
 import ssl
 import zipfile
@@ -79,6 +80,32 @@ PREVIEW_URL_PATTERNS = (
     "fileview.do",
     "docview.do",
 )
+SITE_CHROME_NOISE_PATTERNS = (
+    "waqc",
+    "접근성",
+    "품질인증",
+    "누리집가이드",
+    "누리집 가이드",
+    "누리집 이용안내",
+    "누리집 안내서",
+    "홈페이지 운영지침",
+    "정보주체의 동의",
+    "개인정보처리방침",
+    "개인정보 처리방침",
+    "뷰어 다운로드",
+    "아크로뱃",
+    "한글뷰어",
+)
+_CHROME_ID_CLASS_RE = re.compile(
+    r"(?:^|[-_])(?:footer|header|gnb|lnb|snb|sitemap|copyright|quick[-_]?menu|accessibility)(?:$|[-_])",
+    flags=re.IGNORECASE,
+)
+
+
+def is_site_chrome_noise(text_or_url: str) -> bool:
+    """Return True for global site footer/accessibility/viewer links unrelated to a board post."""
+    lower = (text_or_url or "").lower()
+    return any(pat in lower for pat in SITE_CHROME_NOISE_PATTERNS)
 GENERIC_LINK_LABELS = {"다운로드", "첨부파일", "파일받기", "내려받기", "download", "첨부"}
 CRAWLER_USER_AGENT = "Mozilla/5.0 (compatible; EduGuidePublicCrawler/1.0)"
 
@@ -529,12 +556,33 @@ def extract_attachment_links_from_detail_html(
     ):
         download_prefix = "/common/nttFileDownload.do?fileKey="
 
-    for anchor in soup.find_all("a"):
+    for chrome_tag in list(soup.find_all(["header", "nav", "footer", "aside"])):
+        chrome_tag.decompose()
+    for tag in list(soup.find_all(True)):
+        if getattr(tag, "attrs", None) is None or tag.name in ("html", "body"):
+            continue
+        id_cls = " ".join(
+            [str(tag.get("id") or "")]
+            + [str(c) for c in (tag.get("class") or [])]
+        )
+        if id_cls.strip() and _CHROME_ID_CLASS_RE.search(id_cls):
+            tag.decompose()
+
+    search_root = soup
+    view_container = soup.select_one(
+        ".bbs_view, .board_view, .ntt_view, .view_wrap, .view_con, #subContent, #contents, main, article"
+    )
+    if view_container is not None and view_container.find("a") is not None:
+        search_root = view_container
+
+    for anchor in search_root.find_all("a"):
         href = str(anchor.get("href") or "").strip()
         onclick = str(anchor.get("onclick") or "").strip()
         text = " ".join(anchor.get_text(" ", strip=True).split())
         attr_title = " ".join(str(anchor.get("title") or "").split())
         attr_title_clean = re.sub(r"\s*다운로드\s*$", "", attr_title).strip()
+        if is_site_chrome_noise(f"{text} {attr_title_clean} {href}"):
+            continue
 
         gofd_call = re.search(
             r"goFileDown\(\s*['\"]([A-Za-z0-9_-]+)['\"]\s*\)",
@@ -778,7 +826,23 @@ class PortalCrawler:
                     verify=ssl_ctx,
                     headers={"User-Agent": CRAWLER_USER_AGENT},
                 ) as client:
-                    for board_url in agency.get("boardUrls", []):
+                    board_urls = agency.get("boardUrls", [])
+                    board_quota = max(
+                        3, math.ceil(max_docs_per_agency / max(1, len(board_urls)))
+                    )
+                    max_files_per_post = 3
+
+                    for board_idx, board_url in enumerate(board_urls):
+                        if len(agency_items) >= max_docs_per_agency:
+                            break
+                        remaining_boards = max(1, len(board_urls) - board_idx)
+                        remaining_agency = max_docs_per_agency - len(agency_items)
+                        cur_board_cap = min(
+                            remaining_agency,
+                            max(board_quota, math.ceil(remaining_agency / remaining_boards)),
+                        )
+                        board_collected = 0
+
                         try:
                             safe_board = assert_public_url(board_url)
                         except SecurityPolicyError as exc:
@@ -789,7 +853,10 @@ class PortalCrawler:
                         seen_post_urls: set[str] = set()
 
                         for page_num in range(1, total_pages + 1):
-                            if len(agency_items) >= max_docs_per_agency:
+                            if (
+                                len(agency_items) >= max_docs_per_agency
+                                or board_collected >= cur_board_cap
+                            ):
                                 break
                             page_url = build_paginated_board_url(safe_board, page_num)
                             if delay_seconds > 0 and page_num > 1:
@@ -802,24 +869,38 @@ class PortalCrawler:
                                 break
 
                             found_new_on_page = False
+                            direct_limit = min(
+                                cur_board_cap - board_collected,
+                                max_docs_per_agency - len(agency_items),
+                            )
                             direct_items = extract_links_from_html(
                                 html=resp.text,
                                 base_url=page_url,
                                 agency_id=agency["id"],
                                 board_name=board_name,
-                                limit=max_docs_per_agency - len(agency_items),
+                                limit=direct_limit,
                             )
                             for item in direct_items:
-                                if item.file_url not in seen_file_urls:
+                                if is_site_chrome_noise(f"{item.title} {item.file_name} {item.file_url}"):
+                                    continue
+                                if (
+                                    item.file_url not in seen_file_urls
+                                    and board_collected < cur_board_cap
+                                    and len(agency_items) < max_docs_per_agency
+                                ):
                                     seen_file_urls.add(item.file_url)
                                     agency_items.append(item)
+                                    board_collected += 1
                                     found_new_on_page = True
 
-                            if len(agency_items) < max_docs_per_agency:
+                            if (
+                                len(agency_items) < max_docs_per_agency
+                                and board_collected < cur_board_cap
+                            ):
                                 post_links = extract_post_links_from_html(
                                     html=resp.text,
                                     base_url=page_url,
-                                    limit=max_docs_per_agency * 2,
+                                    limit=max(cur_board_cap * 2, 10),
                                 )
                                 new_posts = [
                                     (u, t) for (u, t) in post_links if u not in seen_post_urls
@@ -827,7 +908,10 @@ class PortalCrawler:
                                 for post_url, post_title in new_posts:
                                     seen_post_urls.add(post_url)
                                     found_new_on_page = True
-                                    if len(agency_items) >= max_docs_per_agency:
+                                    if (
+                                        len(agency_items) >= max_docs_per_agency
+                                        or board_collected >= cur_board_cap
+                                    ):
                                         break
                                     if delay_seconds > 0:
                                         await asyncio.sleep(delay_seconds)
@@ -836,18 +920,28 @@ class PortalCrawler:
                                             client, post_url
                                         )
                                         detail_resp.raise_for_status()
+                                        per_post_limit = min(
+                                            max_files_per_post,
+                                            cur_board_cap - board_collected,
+                                            max_docs_per_agency - len(agency_items),
+                                        )
                                         detail_items = extract_attachment_links_from_detail_html(
                                             html=detail_resp.text,
                                             base_url=post_url,
                                             agency_id=agency["id"],
                                             board_name=board_name,
                                             post_title=post_title,
-                                            limit=max_docs_per_agency - len(agency_items),
+                                            limit=per_post_limit,
                                         )
                                         for item in detail_items:
-                                            if item.file_url not in seen_file_urls:
+                                            if (
+                                                item.file_url not in seen_file_urls
+                                                and board_collected < cur_board_cap
+                                                and len(agency_items) < max_docs_per_agency
+                                            ):
                                                 seen_file_urls.add(item.file_url)
                                                 agency_items.append(item)
+                                                board_collected += 1
                                     except Exception as exc:
                                         agency_errors.append(
                                             f"{agency['id']} 상세({post_url}): {exc}"
@@ -855,9 +949,6 @@ class PortalCrawler:
 
                             if not found_new_on_page:
                                 break
-
-                        if len(agency_items) >= max_docs_per_agency:
-                            break
 
                 final_items = agency_items[:max_docs_per_agency]
                 logger.info(

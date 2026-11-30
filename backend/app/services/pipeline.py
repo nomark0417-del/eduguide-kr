@@ -165,11 +165,19 @@ def build_sections_from_text(
         heading_blocks.append((cur_clause or "본문", cur_title, cur_offset, cur_lines))
 
     sections: List[DocumentSection] = []
+    seen_bodies: set[str] = set()
     if len(heading_blocks) >= 2:
-        for idx, (clause, sec_title, offset, body_lines) in enumerate(
-            heading_blocks[:12], start=1
-        ):
+        for clause, sec_title, offset, body_lines in heading_blocks:
             body = "\n".join(body_lines).strip() or sec_title
+            norm_body = re.sub(r"\s+", " ", body).strip()
+            meaningful_len = len(re.sub(r"[\s…·.\-_—\d]+", "", norm_body))
+            table_item = table_list[len(sections)] if len(sections) < len(table_list) else None
+            if meaningful_len < 10 and table_item is None:
+                continue
+            if norm_body in seen_bodies:
+                continue
+            seen_bodies.add(norm_body)
+            idx = len(sections) + 1
             sections.append(
                 DocumentSection(
                     id=f"{doc_id}-s{idx}",
@@ -177,10 +185,13 @@ def build_sections_from_text(
                     title=sec_title,
                     page=max(1, offset // 1800 + 1),
                     content=body[:4000],
-                    table=table_list[idx - 1] if idx - 1 < len(table_list) else None,
+                    table=table_item,
                 )
             )
-        return sections
+            if len(sections) >= 12:
+                break
+        if sections:
+            return sections
 
     chunk_size = 1500
     chunks: List[str] = []
@@ -205,7 +216,12 @@ def build_sections_from_text(
     if not chunks:
         chunks = [cleaned[:chunk_size]]
 
-    for idx, chunk in enumerate(chunks, start=1):
+    for chunk in chunks:
+        norm_chunk = re.sub(r"\s+", " ", chunk).strip()
+        if norm_chunk in seen_bodies and len(chunks) > 1:
+            continue
+        seen_bodies.add(norm_chunk)
+        idx = len(sections) + 1
         sections.append(
             DocumentSection(
                 id=f"{doc_id}-s{idx}",

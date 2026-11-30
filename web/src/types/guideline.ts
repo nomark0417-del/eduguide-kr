@@ -6,6 +6,7 @@ export interface Agency {
   shortName: string;
   region: AgencyRegion;
   portalUrl: string;
+  resourceBoardUrl?: string;
 }
 
 export type GuidelineCategory =

@@ -118,6 +118,32 @@ const ATTACHMENT_ENDPOINT_PATTERNS = [
   'getfile',
   'filedownload',
 ];
+
+const SITE_CHROME_NOISE_PATTERNS = [
+  'waqc',
+  '접근성',
+  '품질인증',
+  '누리집가이드',
+  '누리집 가이드',
+  '누리집 이용안내',
+  '누리집 안내서',
+  '홈페이지 운영지침',
+  '정보주체의 동의',
+  '개인정보처리방침',
+  '개인정보 처리방침',
+  '뷰어 다운로드',
+  '아크로뱃',
+  '한글뷰어',
+] as const;
+
+export function isSiteChromeNoise(textOrUrl: string): boolean {
+  const lower = (textOrUrl ?? '').toLowerCase();
+  return SITE_CHROME_NOISE_PATTERNS.some((pat) => lower.includes(pat));
+}
+
+function stripChromeSections(html: string): string {
+  return html.replace(/<(header|nav|footer|aside)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+}
 const PREVIEW_URL_PATTERNS = [
   'synapviewer',
   '/synap/',
@@ -572,12 +598,16 @@ export function extractAttachmentLinksFromDetailHtml(
     downloadPrefix = '/common/nttFileDownload.do?fileKey=';
   }
 
-  for (const anchor of parseAnchors(html)) {
+  const detailAnchors = parseAnchors(stripChromeSections(html));
+  for (const anchor of detailAnchors) {
     const href = (anchor.attrs.href ?? '').trim();
     const hrefLower = href.toLowerCase();
     const onclick = (anchor.attrs.onclick ?? '').trim();
     const attrTitle = (anchor.attrs.title ?? '').replace(/\s+/g, ' ').trim();
     const attrTitleClean = attrTitle.replace(/\s*다운로드\s*$/, '').trim();
+    if (isSiteChromeNoise(`${anchor.text} ${attrTitleClean} ${href}`)) {
+      continue;
+    }
 
     const gofdCall = `${href} ${onclick}`.match(
       /goFileDown\(\s*['"]([A-Za-z0-9_-]+)['"]\s*\)/i

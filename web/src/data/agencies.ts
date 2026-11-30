@@ -7,6 +7,7 @@ export const AGENCIES: Agency[] = [
     shortName: '교육부',
     region: '중앙',
     portalUrl: 'https://www.moe.go.kr',
+    resourceBoardUrl: 'https://www.moe.go.kr/boardCnts/listRenew.do?boardID=316&m=0302&s=moe',
   },
   {
     id: 'seoul',
@@ -14,6 +15,7 @@ export const AGENCIES: Agency[] = [
     shortName: '서울교육청',
     region: '수도권',
     portalUrl: 'https://www.sen.go.kr',
+    resourceBoardUrl: 'https://buseo.sen.go.kr/buseo/bu05/user/bbs/BD_selectBbsList.do?q_bbsSn=1199',
   },
   {
     id: 'busan',
@@ -21,6 +23,7 @@ export const AGENCIES: Agency[] = [
     shortName: '부산교육청',
     region: '영남',
     portalUrl: 'https://www.pen.go.kr',
+    resourceBoardUrl: 'https://www.pen.go.kr/main/na/ntt/selectNttList.do?mi=30161&bbsId=2304',
   },
   {
     id: 'daegu',
@@ -28,6 +31,7 @@ export const AGENCIES: Agency[] = [
     shortName: '대구교육청',
     region: '영남',
     portalUrl: 'https://www.dge.go.kr',
+    resourceBoardUrl: 'https://www.dge.go.kr/main/na/ntt/selectNttList.do?mi=5265&bbsId=1062',
   },
   {
     id: 'incheon',
@@ -35,6 +39,7 @@ export const AGENCIES: Agency[] = [
     shortName: '인천교육청',
     region: '수도권',
     portalUrl: 'https://www.ice.go.kr',
+    resourceBoardUrl: 'https://www.ice.go.kr/ice/na/ntt/selectNttList.do?mi=11689&bbsId=1495',
   },
   {
     id: 'gwangju',
@@ -42,6 +47,7 @@ export const AGENCIES: Agency[] = [
     shortName: '광주교육청',
     region: '호남',
     portalUrl: 'https://www.gen.go.kr',
+    resourceBoardUrl: 'https://gen.jge.go.kr/xboard/board.php?tbnum=193',
   },
   {
     id: 'daejeon',
@@ -49,6 +55,7 @@ export const AGENCIES: Agency[] = [
     shortName: '대전교육청',
     region: '충청',
     portalUrl: 'https://www.dje.go.kr',
+    resourceBoardUrl: 'https://www.dje.go.kr/boardCnts/list.do?boardID=10549&m=030605&s=dje',
   },
   {
     id: 'ulsan',
@@ -56,6 +63,7 @@ export const AGENCIES: Agency[] = [
     shortName: '울산교육청',
     region: '영남',
     portalUrl: 'https://use.go.kr',
+    resourceBoardUrl: 'https://use.go.kr/user/bbs/BD_selectBbsList.do?q_bbsSn=1940',
   },
   {
     id: 'sejong',
@@ -63,6 +71,7 @@ export const AGENCIES: Agency[] = [
     shortName: '세종교육청',
     region: '충청',
     portalUrl: 'https://www.sje.go.kr',
+    resourceBoardUrl: 'https://www.sje.go.kr/sje/na/ntt/selectNttList.do?mi=52508&bbsId=118',
   },
   {
     id: 'gyeonggi',
@@ -70,6 +79,7 @@ export const AGENCIES: Agency[] = [
     shortName: '경기교육청',
     region: '수도권',
     portalUrl: 'https://www.goe.go.kr',
+    resourceBoardUrl: 'https://www.goe.go.kr/goe/na/ntt/selectNttList.do?mi=10961&bbsId=2675',
   },
   {
     id: 'gangwon',
@@ -77,6 +87,7 @@ export const AGENCIES: Agency[] = [
     shortName: '강원교육청',
     region: '강원·제주',
     portalUrl: 'https://www.gwe.go.kr',
+    resourceBoardUrl: 'https://www.gwe.go.kr/main/bbs/list.do?key=bTIzMDcyMTExOTg1NTA=',
   },
   {
     id: 'chungbuk',
@@ -84,6 +95,7 @@ export const AGENCIES: Agency[] = [
     shortName: '충북교육청',
     region: '충청',
     portalUrl: 'https://www.cbe.go.kr',
+    resourceBoardUrl: 'https://www.cbe.go.kr/cbe/na/ntt/selectNttList.do?mi=11456&bbsId=1770',
   },
   {
     id: 'chungnam',
@@ -91,6 +103,7 @@ export const AGENCIES: Agency[] = [
     shortName: '충남교육청',
     region: '충청',
     portalUrl: 'https://www.cne.go.kr',
+    resourceBoardUrl: 'https://www.cne.go.kr/boardCnts/list.do?boardID=926&m=021603&s=cne',
   },
   {
     id: 'jeonbuk',
@@ -98,6 +111,7 @@ export const AGENCIES: Agency[] = [
     shortName: '전북교육청',
     region: '호남',
     portalUrl: 'https://www.jbe.go.kr',
+    resourceBoardUrl: 'https://www.jbe.go.kr/open/board/list.jbe?boardId=BBS_0000113&menuCd=DOM_000001001001006000',
   },
   {
     id: 'jeonnam',
@@ -105,6 +119,7 @@ export const AGENCIES: Agency[] = [
     shortName: '전남교육청',
     region: '호남',
     portalUrl: 'https://www.jne.go.kr',
+    resourceBoardUrl: 'https://www.jge.go.kr/open/na/ntt/selectNttList.do?mi=554&bbsId=298',
   },
   {
     id: 'gyeongbuk',
@@ -112,6 +127,7 @@ export const AGENCIES: Agency[] = [
     shortName: '경북교육청',
     region: '영남',
     portalUrl: 'https://www.gbe.kr',
+    resourceBoardUrl: 'https://www.gbe.kr/main/na/ntt/selectNttList.do?mi=3432&bbsId=1875',
   },
   {
     id: 'gyeongnam',
@@ -119,6 +135,7 @@ export const AGENCIES: Agency[] = [
     shortName: '경남교육청',
     region: '영남',
     portalUrl: 'https://www.gne.go.kr',
+    resourceBoardUrl: 'https://www.gne.go.kr/user/bbs/BD_selectBbsList.do?q_bbsSn=1197',
   },
   {
     id: 'jeju',
@@ -126,6 +143,7 @@ export const AGENCIES: Agency[] = [
     shortName: '제주교육청',
     region: '강원·제주',
     portalUrl: 'https://www.jje.go.kr',
+    resourceBoardUrl: 'https://www.jje.go.kr/board/list.jje?boardId=BBS_0000077&menuCd=DOM_000000115016002000&contentsSid=1336',
   },
 ];
 

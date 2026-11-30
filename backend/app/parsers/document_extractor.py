@@ -18,7 +18,11 @@ from pypdf import PdfReader
 logger = logging.getLogger(__name__)
 
 HWPTAG_PARA_TEXT = 67
-HWP_INLINE_CONTROL_CHARS = {1, 2, 3, 11, 12, 14, 15, 16, 17, 18, 21, 22, 23}
+# HWP 5.0 spec: all extended (2-byte char) and inline (16-byte / 8-WCHAR) control codes
+HWP_16BYTE_CONTROL_CHARS = {
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+}
+HWP_INLINE_CONTROL_CHARS = HWP_16BYTE_CONTROL_CHARS
 
 
 @dataclass
@@ -35,20 +39,156 @@ class ExtractedDocument:
     page_count: int = 1
     engine: str = "unknown"
 
+_PUA_BULLET_MAP = {
+    "\uf06c": "• ",
+    "\uf0a7": "• ",
+    "\uf0b7": "• ",
+    "\uf0d8": "• ",
+    "\uf076": "• ",
+    "\uf0fc": "✓ ",
+    "\uf09f": "• ",
+}
+_WEIRD_SCRIPT_RE = re.compile(
+    r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u0400-\u0fff\u00c0-\u024f\u0300-\u036f]"
+)
+_HANGUL_RE = re.compile(r"[가-힣]")
+_OVERPRINT_YEAR_RE = re.compile(r"([12]\d{3})(?:\s*\1){2,}")
+_OVERPRINT_PHRASE_RE = re.compile(r"([^\W\d_].{1,35}?)(?:\s*\1){2,}")
+
+
+def _collapse_if_multi_char(match: re.Match[str]) -> str:
+    token = match.group(1)
+    compact = re.sub(r"\s+", "", token)
+    if len(set(compact)) < 2:
+        return match.group(0)
+    return token
+
+
+def is_garbled_cmap_line(raw_line: str) -> bool:
+    """Return True when a line appears to come from an unmapped/garbled ToUnicode PDF CMap."""
+    stripped = raw_line.strip()
+    if not stripped:
+        return False
+
+    non_ws = re.sub(r"\s+", "", stripped)
+    if not non_ws:
+        return False
+
+    hangul_count = len(_HANGUL_RE.findall(stripped))
+    weird_count = len(_WEIRD_SCRIPT_RE.findall(stripped))
+
+    if weird_count >= 4 and hangul_count < 3:
+        return True
+    if weird_count / len(non_ws) > 0.15:
+        return True
+
+    # Detect repeated single-letter font-encoding garbage like "jjjjjj" or "XXXXXX"
+    if re.search(r"([a-z])\1{5,}", stripped.lower()) and hangul_count < 3:
+        return True
+
+    # Detect Caesar-shifted CMap tokens such as "$0/5&/54" with zero real Korean/ASCII words
+    if (
+        len(non_ws) <= 20
+        and hangul_count == 0
+        and re.search(r"[\$#@~`^]", non_ws)
+        and re.search(r"[/&]", non_ws)
+        and len(re.findall(r"[A-Za-z]{3,}", stripped)) == 0
+    ):
+        return True
+
+    return False
+
+
+def collapse_overprint_repetitions(text: str) -> str:
+    """Collapse 3x+ PDF/HWP overprint shadow repetitions while preserving valid prose and digits."""
+    if not text:
+        return ""
+    out = _OVERPRINT_YEAR_RE.sub(r"\1", text)
+    out = _OVERPRINT_PHRASE_RE.sub(_collapse_if_multi_char, out)
+    # Run a second pass for nested phrase+word shadow layers
+    out = _OVERPRINT_PHRASE_RE.sub(_collapse_if_multi_char, out)
+    return out
+
 
 def _local_name(tag: str) -> str:
     return tag.split("}", 1)[-1] if "}" in tag else tag
 
 
 def clean_extracted_text(text: str) -> str:
-    """Strip surrogates/NUL/zero-width Unicode chars, normalize NBSP, and collapse extra blank lines."""
+    """Normalize bullets, strip surrogates/garbled CMap lines/control chars, collapse overprint & TOC dots."""
     if not text:
         return ""
-    cleaned = re.sub(r"[\ud800-\udfff\x00\u200b\u200c\u200d\ufeff]", "", text)
-    cleaned = cleaned.replace("\xa0", " ")
-    cleaned = "\n".join(line.rstrip() for line in cleaned.splitlines())
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
-    return cleaned.strip()
+
+    cleaned = text
+    for pua_char, replacement in _PUA_BULLET_MAP.items():
+        cleaned = cleaned.replace(pua_char, replacement)
+
+    cleaned = cleaned.replace("\xa0", " ").replace("\u3164", " ")
+    # Remove lone surrogates, NUL, zero-width spaces, and remaining PUA glyphs
+    cleaned = re.sub(r"[\ud800-\udfff\x00\u200b\u200c\u200d\ufeff\ue000-\uf8ff]", "", cleaned)
+
+    kept_lines: List[str] = []
+    prev_norm = ""
+    for line in cleaned.splitlines():
+        if is_garbled_cmap_line(line):
+            continue
+        # Strip leftover stray control characters on partially affected lines
+        line_clean = re.sub(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", "", line)
+        line_clean = re.sub(r"[·․ㆍ…]{4,}", " … ", line_clean)
+        line_clean = re.sub(r"\.{5,}", " … ", line_clean)
+        line_clean = re.sub(r"[-_=━─]{6,}", " — ", line_clean)
+        line_clean = collapse_overprint_repetitions(line_clean)
+        line_clean = re.sub(r"[ \t]{2,}", " ", line_clean).strip()
+
+        if not line_clean:
+            if kept_lines and kept_lines[-1] != "":
+                kept_lines.append("")
+            continue
+
+        norm_cmp = re.sub(r"\s+", " ", line_clean)
+        if norm_cmp == prev_norm and len(norm_cmp) >= 4:
+            continue
+        prev_norm = norm_cmp
+        kept_lines.append(line_clean)
+
+    joined = "\n".join(kept_lines)
+    joined = re.sub(r"\n{3,}", "\n\n", joined)
+    return joined.strip()
+
+
+def _collect_hwpx_t_text(t_el: ET.Element) -> str:
+    """Collect text inside an HWPX <hp:t> element including inline spaces/breaks without descending into tables."""
+    parts: List[str] = []
+    if t_el.text:
+        parts.append(t_el.text)
+    for child in t_el:
+        cname = _local_name(child.tag)
+        if cname in ("tab", "fwSpace", "nbSpace"):
+            parts.append(" ")
+        elif cname == "lineBreak":
+            parts.append("\n")
+        elif cname == "hyphen":
+            parts.append("-")
+        if child.tail:
+            parts.append(child.tail)
+    return "".join(parts)
+
+
+def _extract_direct_paragraph_text(p_el: ET.Element) -> str:
+    """Extract only runs directly owned by this <hp:p>, never recursing into nested <hp:tbl>/<hp:subList>."""
+    parts: List[str] = []
+    for child in p_el:
+        if _local_name(child.tag) != "run":
+            continue
+        for run_child in child:
+            cname = _local_name(run_child.tag)
+            if cname == "t":
+                parts.append(_collect_hwpx_t_text(run_child))
+            elif cname in ("tab", "fwSpace", "nbSpace"):
+                parts.append(" ")
+            elif cname == "lineBreak":
+                parts.append("\n")
+    return "".join(parts).strip()
 
 
 def extract_hwpx_bytes(raw_bytes: bytes) -> ExtractedDocument:
@@ -85,12 +225,13 @@ def extract_hwpx_bytes(raw_bytes: bytes) -> ExtractedDocument:
                     for tc_el in tr_el:
                         if _local_name(tc_el.tag) != "tc":
                             continue
-                        cell_texts = [
-                            t_el.text.strip()
-                            for t_el in tc_el.iter()
-                            if _local_name(t_el.tag) == "t" and t_el.text and t_el.text.strip()
-                        ]
-                        row_cells.append(" ".join(cell_texts))
+                        cell_parts: List[str] = []
+                        for p_cell in tc_el.iter():
+                            if _local_name(p_cell.tag) == "p":
+                                p_txt = _extract_direct_paragraph_text(p_cell)
+                                if p_txt:
+                                    cell_parts.append(p_txt)
+                        row_cells.append(clean_extracted_text(" ".join(cell_parts)))
                     if row_cells:
                         matrix.append(row_cells)
 
@@ -105,17 +246,12 @@ def extract_hwpx_bytes(raw_bytes: bytes) -> ExtractedDocument:
                         )
                     )
 
-            # Extract paragraphs outside/inside text runs
+            # Extract paragraphs using direct run children only (prevents 2~3x table/shape duplication)
             for p_el in root.iter():
                 if _local_name(p_el.tag) != "p":
                     continue
-                parts = [
-                    t_el.text
-                    for t_el in p_el.iter()
-                    if _local_name(t_el.tag) == "t" and t_el.text
-                ]
-                line = "".join(parts).strip()
-                if line:
+                line = _extract_direct_paragraph_text(p_el)
+                if line and (not paragraphs or paragraphs[-1] != line):
                     paragraphs.append(line)
 
     full_text = clean_extracted_text("\n".join(paragraphs))
@@ -134,14 +270,14 @@ def _decode_hwp_para_text(payload: bytes) -> str:
     length = len(payload)
     while idx + 1 < length:
         code = struct.unpack_from("<H", payload, idx)[0]
-        if code in HWP_INLINE_CONTROL_CHARS:
+        if code in HWP_16BYTE_CONTROL_CHARS:
+            if code == 9:
+                chars.append(" ")
             idx += 16
             continue
         if code < 32:
             if code in (10, 13):
                 chars.append("\n")
-            elif code == 9:
-                chars.append("\t")
             elif code == 24:
                 chars.append("-")
             elif code in (30, 31):
@@ -217,15 +353,72 @@ def extract_hwp_bytes(raw_bytes: bytes) -> ExtractedDocument:
 
 
 def extract_pdf_bytes(raw_bytes: bytes) -> ExtractedDocument:
-    """Extract text page by page from PDF using pypdf."""
+    """Extract text page by page from PDF using pypdf, deduplicating overprint layers and CMap noise."""
     reader = PdfReader(io.BytesIO(raw_bytes))
     pages_text: List[str] = []
+    total_raw_lines = 0
+    garbled_lines = 0
+
     for page in reader.pages:
-        extracted = clean_extracted_text(page.extract_text() or "")
+        seen_spans: set[tuple[int, int, str]] = set()
+        parts: List[str] = []
+
+        def _visitor(text: str, _cm: object, tm: object, _font_dict: object, _font_size: object) -> None:
+            if not text:
+                return
+            stripped = text.strip()
+            if not stripped:
+                parts.append(text)
+                return
+            try:
+                tx = round(float(tm[4]) / 3.0) if tm and len(tm) >= 6 else 0  # type: ignore[index]
+                ty = round(float(tm[5]) / 3.0) if tm and len(tm) >= 6 else 0  # type: ignore[index]
+            except (TypeError, ValueError):
+                tx, ty = 0, 0
+            span_key = (tx, ty, stripped)
+            if span_key in seen_spans:
+                return
+            seen_spans.add(span_key)
+            parts.append(text)
+
+        try:
+            page.extract_text(visitor_text=_visitor)
+            raw_page_text = "".join(parts)
+        except Exception:
+            raw_page_text = page.extract_text() or ""
+
+        for raw_line in raw_page_text.splitlines():
+            if not raw_line.strip():
+                continue
+            total_raw_lines += 1
+            if is_garbled_cmap_line(raw_line):
+                garbled_lines += 1
+
+        extracted = clean_extracted_text(raw_page_text)
         if extracted:
             pages_text.append(extracted)
+
+    full_text = clean_extracted_text("\n\n".join(pages_text))
+    clean_hangul = len(_HANGUL_RE.findall(full_text))
+    clean_eng_words = re.findall(r"[A-Za-z]{2,}", full_text)
+
+    if garbled_lines >= 5 and (
+        len(full_text) < 40
+        or (
+            garbled_lines >= max(1, total_raw_lines) * 0.45
+            and clean_hangul < 40
+            and len(clean_eng_words) < 6
+        )
+    ):
+        return ExtractedDocument(
+            text="",
+            tables=[],
+            page_count=max(1, len(reader.pages)),
+            engine="pypdf-font-encoded-pdf",
+        )
+
     return ExtractedDocument(
-        text=clean_extracted_text("\n\n".join(pages_text)),
+        text=full_text,
         tables=[],
         page_count=max(1, len(reader.pages)),
         engine="pypdf",

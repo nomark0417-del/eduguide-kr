@@ -20,6 +20,7 @@ AGENCIES: List[Dict[str, Any]] = [
         "portalUrl": "https://www.sen.go.kr",
         "boardUrls": [
             "https://buseo.sen.go.kr/buseo/bu05/user/bbs/BD_selectBbsList.do?q_bbsSn=1199",
+            "https://buseo.sen.go.kr/buseo/bu05/user/bbs/BD_selectBbsList.do?q_bbsSn=1204",
             "https://buseo.sen.go.kr/buseo/bu01/user/bbs/BD_selectBbsList.do?q_bbsSn=1172",
         ],
     },
@@ -41,7 +42,9 @@ AGENCIES: List[Dict[str, Any]] = [
         "region": "영남",
         "portalUrl": "https://www.dge.go.kr",
         "boardUrls": [
-            "https://www.dge.go.kr/main/na/ntt/selectNttList.do?mi=5186&bbsId=1031"
+            "https://www.dge.go.kr/main/na/ntt/selectNttList.do?mi=5265&bbsId=1062",
+            "https://www.dge.go.kr/main/na/ntt/selectNttList.do?mi=5748&bbsId=1092",
+            "https://www.dge.go.kr/main/na/ntt/selectNttList.do?mi=5711&bbsId=1080",
         ],
     },
     {
@@ -61,7 +64,11 @@ AGENCIES: List[Dict[str, Any]] = [
         "shortName": "광주교육청",
         "region": "호남",
         "portalUrl": "https://www.gen.go.kr",
-        "boardUrls": ["http://gen.jge.go.kr/opengen/xboard/board.php?tbnum=11"],
+        "boardUrls": [
+            "https://gen.jge.go.kr/xboard/board.php?tbnum=193",
+            "https://www.gen.go.kr/xboard/board.php?tbnum=542",
+            "http://gen.jge.go.kr/opengen/xboard/board.php?tbnum=11",
+        ],
     },
     {
         "id": "daejeon",
@@ -70,8 +77,9 @@ AGENCIES: List[Dict[str, Any]] = [
         "region": "충청",
         "portalUrl": "https://www.dje.go.kr",
         "boardUrls": [
-            "https://www.dje.go.kr/boardCnts/list.do?boardID=447&m=020705&s=dje",
-            "https://www.dje.go.kr/boardCnts/list.do?boardID=1048&m=010203&s=dje",
+            "https://www.dje.go.kr/boardCnts/list.do?boardID=10549&m=030605&s=dje",
+            "https://www.dje.go.kr/boardCnts/list.do?boardID=10375&m=030609&s=dje",
+            "https://www.dje.go.kr/boardCnts/list.do?boardID=46&m=030602&s=dje",
         ],
     },
     {
@@ -127,8 +135,9 @@ AGENCIES: List[Dict[str, Any]] = [
         "region": "충청",
         "portalUrl": "https://www.cbe.go.kr",
         "boardUrls": [
+            "https://www.cbe.go.kr/cbe/na/ntt/selectNttList.do?mi=11456&bbsId=1770",
+            "https://www.cbe.go.kr/cbe/na/ntt/selectNttList.do?mi=11522&bbsId=1712",
             "https://www.cbe.go.kr/cbe/na/ntt/selectNttList.do?mi=11798&bbsId=1723",
-            "https://www.cbe.go.kr/cbe/na/ntt/selectNttList.do?mi=11800&bbsId=1727",
         ],
     },
     {
@@ -138,7 +147,9 @@ AGENCIES: List[Dict[str, Any]] = [
         "region": "충청",
         "portalUrl": "https://www.cne.go.kr",
         "boardUrls": [
-            "https://www.cne.go.kr/boardCnts/list.do?boardID=20474&m=010102&s=cne"
+            "https://www.cne.go.kr/boardCnts/list.do?boardID=926&m=021603&s=cne",
+            "https://www.cne.go.kr/boardCnts/list.do?boardID=11103&m=010404&s=cne",
+            "https://www.cne.go.kr/boardCnts/list.do?boardID=20474&m=010102&s=cne",
         ],
     },
     {
@@ -181,7 +192,9 @@ AGENCIES: List[Dict[str, Any]] = [
         "region": "영남",
         "portalUrl": "https://www.gne.go.kr",
         "boardUrls": [
-            "https://www.gne.go.kr/user/bbs/BD_selectBbsList.do?q_bbsSn=1197"
+            "https://www.gne.go.kr/user/bbs/BD_selectBbsList.do?q_bbsSn=1197",
+            "https://www.gne.go.kr/user/bbs/BD_selectBbsList.do?q_bbsSn=1240",
+            "https://www.gne.go.kr/user/bbs/BD_selectBbsList.do?q_bbsSn=1237",
         ],
     },
     {
@@ -191,7 +204,9 @@ AGENCIES: List[Dict[str, Any]] = [
         "region": "강원·제주",
         "portalUrl": "https://www.jje.go.kr",
         "boardUrls": [
-            "https://www.jje.go.kr/board/list.jje?boardId=BBS_0000018&menuCd=DOM_000000101013002000"
+            "https://www.jje.go.kr/board/list.jje?boardId=BBS_0000077&menuCd=DOM_000000115016002000&contentsSid=1336",
+            "https://www.jje.go.kr/board/list.jje?boardId=BBS_0000077&menuCd=DOM_000000115020000000&categoryCode1=B",
+            "https://www.jje.go.kr/board/list.jje?boardId=BBS_0000095&menuCd=DOM_000000104001001000&contentsSid=115",
         ],
     },
 ]

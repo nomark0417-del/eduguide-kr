@@ -501,3 +501,86 @@ def test_surrogate_removal_html_rejection_and_cp949_filename_repair() -> None:
     # 4. CP949-as-Latin-1 mojibake Content-Disposition filename repaired to Korean
     cp949_latin1 = "붙임1_2026년.hwpx".encode("cp949").decode("latin-1")
     assert parse_content_disposition_filename(f'attachment; filename="{cp949_latin1}"') == "붙임1_2026년.hwpx"
+
+
+def test_hwpx_no_nested_duplication_and_hwp_16byte_tab_and_cmap_cleanup() -> None:
+    # 1. HWPX nested <hp:tbl> inside <hp:p> must extract cell text exactly once
+    nested_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section"
+        xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">
+  <hp:p>
+    <hp:run><hp:t>2026학년도 지침 개요</hp:t></hp:run>
+    <hp:run>
+      <hp:tbl>
+        <hp:tr>
+          <hp:tc><hp:p><hp:run><hp:t>중복방지표셀</hp:t></hp:run></hp:p></hp:tc>
+          <hp:tc><hp:p><hp:run><hp:t>예산 100,000원</hp:t></hp:run></hp:p></hp:tc>
+        </hp:tr>
+      </hp:tbl>
+    </hp:run>
+  </hp:p>
+</hs:sec>""".encode("utf-8")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("Contents/section0.xml", nested_xml)
+    extracted = extract_document_bytes(buf.getvalue(), "hwpx")
+    assert extracted.text.count("2026학년도 지침 개요") == 1
+    assert extracted.text.count("중복방지표셀") == 1
+    assert extracted.text.count("예산 100,000원") == 1
+
+    # 2. HWP 5.0 16-byte TAB (code 9) skips 14 trailer bytes instead of decoding 䠈ȃ garbage
+    hwp_tab_payload = (
+        "제1조".encode("utf-16-le")
+        + b"\x09\x00"  # TAB control code (16 bytes total)
+        + b"\x08\x48\x03\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"  # 14-byte trailer
+        + "예산기준".encode("utf-16-le")
+    )
+    decoded_hwp = _decode_hwp_para_text(hwp_tab_payload)
+    assert decoded_hwp == "제1조 예산기준"
+    assert "䠈" not in decoded_hwp
+
+    # 3. Clean overprint repetitions, PUA bullets, TOC dots, and garbled CMap lines while keeping numbers/English
+    dirty_text = (
+        "202720272027년도 년도 년도 학교회계 학교회계 학교회계\n"
+        "학생맞춤통합지원의 이해학생맞춤통합지원의 이해학생맞춤통합지원의 이해\n"
+        "Ⅰ \x13\x11\x13\x18ࢲ\x01ب֙\u0a0eҮਭ\n"
+        "\uf06c 주요 변경 사항 ········ 12\n"
+        "집행잔액 100,000원 이하 반납 및 EduGuide 2026 Public Manual 적용"
+    )
+    cleaned = clean_extracted_text(dirty_text)
+    assert "2027년도 학교회계" in cleaned
+    assert "20272027" not in cleaned
+    assert "년도 년도" not in cleaned
+    assert cleaned.count("학생맞춤통합지원의 이해") == 1
+    assert "ࢲ" not in cleaned
+    assert "\uf06c" not in cleaned
+    assert "• 주요 변경 사항 … 12" in cleaned
+    assert "100,000원" in cleaned
+    assert "EduGuide 2026 Public Manual" in cleaned
+
+
+def test_crawler_skips_footer_and_accessibility_waqc_noise() -> None:
+    html = """
+    <html><body>
+      <header><a href="/upload/header_guide.pdf">누리집 가이드.pdf</a></header>
+      <div class="board_view">
+        <a href="/comm/nttFileDownload.do?fileKey=real1" title="2026 교육지침.hwp 다운로드">2026 교육지침.hwp</a>
+        <a href="/comm/nttFileDownload.do?fileKey=waqc1">WAQC_품질인증서.pdf</a>
+        <a href="/comm/nttFileDownload.do?fileKey=priv1">개인정보처리방침_2026.hwp</a>
+      </div>
+      <footer>
+        <a href="/upload/footer_cert.pdf">웹접근성 품질인증서.pdf</a>
+        <a href="/upload/homepage_policy.hwp">홈페이지 운영지침.hwp</a>
+      </footer>
+    </body></html>
+    """
+    files = extract_attachment_links_from_detail_html(
+        html,
+        "https://www.cbe.go.kr/cbe/na/ntt/selectNttInfo.do?mi=11456&bbsId=1770&nttSn=1",
+        "chungbuk",
+        "충북교육청 공개 자료실",
+        limit=10,
+    )
+    assert len(files) == 1
+    assert files[0].file_url == "https://www.cbe.go.kr/comm/nttFileDownload.do?fileKey=real1"
+    assert files[0].file_name == "2026 교육지침.hwp"

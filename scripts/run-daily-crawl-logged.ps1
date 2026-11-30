@@ -1,8 +1,8 @@
 ﻿[CmdletBinding()]
 param(
     [string]$Agencies = 'all',
-    [int]$MaxPages = 2,
-    [int]$MaxDocsPerAgency = 6,
+    [int]$MaxPages = 3,
+    [int]$MaxDocsPerAgency = 15,
     [int]$KeepLogs = 14,
     [switch]$BackfillR2
 )

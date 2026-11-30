@@ -13,11 +13,11 @@ on:
       max_pages:
         description: '게시판당 탐색 최대 페이지 수'
         required: false
-        default: '2'
+        default: '3'
       max_docs_per_agency:
         description: '기관당 최대 수집 첨부 수'
         required: false
-        default: '6'
+        default: '15'
 
 permissions:
   contents: read
@@ -63,8 +63,8 @@ jobs:
           CRAWL_ADMIN_TOKEN: ${{ secrets.CRAWL_ADMIN_TOKEN }}
         run: |
           AGENCIES="${{ github.event.inputs.agencies || 'all' }}"
-          MAX_PAGES="${{ github.event.inputs.max_pages || '2' }}"
-          MAX_DOCS="${{ github.event.inputs.max_docs_per_agency || '6' }}"
+          MAX_PAGES="${{ github.event.inputs.max_pages || '3' }}"
+          MAX_DOCS="${{ github.event.inputs.max_docs_per_agency || '15' }}"
           python -m app.cli.bulk_sync_d1 \
             --worker-url https://eduguide-kr.nomark0417.workers.dev \
             --agencies "$AGENCIES" \
