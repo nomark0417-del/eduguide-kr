@@ -54,6 +54,23 @@ _WEIRD_SCRIPT_RE = re.compile(
 _HANGUL_RE = re.compile(r"[가-힣]")
 _OVERPRINT_YEAR_RE = re.compile(r"([12]\d{3})(?:\s*\1){2,}")
 _OVERPRINT_PHRASE_RE = re.compile(r"([^\W\d_].{1,35}?)(?:\s*\1){2,}")
+_OVERPRINT_SINGLE_HANGUL_RE = re.compile(r"([가-힣])\1{3,}")
+_OVERPRINT_SPACED_HANGUL_RE = re.compile(r"([가-힣])(?:[ \t]+\1){3,}")
+
+
+def _build_ks1001_hangul_set() -> frozenset[str]:
+    chars: set[str] = set()
+    for code in range(0xAC00, 0xD7A4):
+        ch = chr(code)
+        try:
+            ch.encode("iso2022_kr")
+            chars.add(ch)
+        except UnicodeEncodeError:
+            pass
+    return frozenset(chars)
+
+
+_KS1001_HANGUL = _build_ks1001_hangul_set()
 
 
 def _collapse_if_multi_char(match: re.Match[str]) -> str:
@@ -96,6 +113,13 @@ def is_garbled_cmap_line(raw_line: str) -> bool:
     ):
         return True
 
+    # Detect broken Korean ToUnicode CMap producing high ratios of non-KS X 1001 Hangul syllables
+    hangul_chars = _HANGUL_RE.findall(stripped)
+    if len(hangul_chars) >= 6:
+        rare_hangul = sum(1 for ch in hangul_chars if ch not in _KS1001_HANGUL)
+        if rare_hangul / len(hangul_chars) >= 0.40:
+            return True
+
     return False
 
 
@@ -104,6 +128,8 @@ def collapse_overprint_repetitions(text: str) -> str:
     if not text:
         return ""
     out = _OVERPRINT_YEAR_RE.sub(r"\1", text)
+    out = _OVERPRINT_SPACED_HANGUL_RE.sub(r"\1", out)
+    out = _OVERPRINT_SINGLE_HANGUL_RE.sub(r"\1", out)
     out = _OVERPRINT_PHRASE_RE.sub(_collapse_if_multi_char, out)
     # Run a second pass for nested phrase+word shadow layers
     out = _OVERPRINT_PHRASE_RE.sub(_collapse_if_multi_char, out)
@@ -399,15 +425,28 @@ def extract_pdf_bytes(raw_bytes: bytes) -> ExtractedDocument:
             pages_text.append(extracted)
 
     full_text = clean_extracted_text("\n\n".join(pages_text))
-    clean_hangul = len(_HANGUL_RE.findall(full_text))
+    clean_hangul_chars = _HANGUL_RE.findall(full_text)
+    clean_hangul = len(clean_hangul_chars)
     clean_eng_words = re.findall(r"[A-Za-z]{2,}", full_text)
+    non_ks_ratio = (
+        sum(1 for ch in clean_hangul_chars if ch not in _KS1001_HANGUL) / clean_hangul
+        if clean_hangul >= 30
+        else 0.0
+    )
 
-    if garbled_lines >= 5 and (
-        len(full_text) < 40
+    garbled_line_ratio = garbled_lines / max(1, total_raw_lines)
+    if (
+        non_ks_ratio >= 0.35
         or (
-            garbled_lines >= max(1, total_raw_lines) * 0.45
-            and clean_hangul < 40
-            and len(clean_eng_words) < 6
+            garbled_lines >= 5
+            and (
+                len(full_text) < 40
+                or (
+                    garbled_line_ratio >= 0.45
+                    and clean_hangul < 40
+                    and (garbled_line_ratio >= 0.70 or len(clean_eng_words) < 6)
+                )
+            )
         )
     ):
         return ExtractedDocument(

@@ -584,3 +584,18 @@ def test_crawler_skips_footer_and_accessibility_waqc_noise() -> None:
     assert len(files) == 1
     assert files[0].file_url == "https://www.cbe.go.kr/comm/nttFileDownload.do?fileKey=real1"
     assert files[0].file_name == "2026 교육지침.hwp"
+
+
+def test_detects_broken_hangul_cmap_and_collapses_4x_hangul_shadow_overprints() -> None:
+    from app.parsers.document_extractor import (
+        collapse_overprint_repetitions,
+        is_garbled_cmap_line,
+    )
+
+    assert is_garbled_cmap_line("묉퓚퓹칥악퓽푩쁍픵픾삁삝 틽픭슝픭팁햽몙쪮") is True
+    assert is_garbled_cmap_line("2026학년도 학교회계 예산편성 기본지침 주요 안내") is False
+
+    collapsed = collapse_overprint_repetitions(
+        "공립 유유유유유유･･････초초초초초초 — 학 학 학 학 교 교 교 교 상 상 상 상 징징징징징징 · 가가가 · 100,000원 · OOO"
+    )
+    assert collapsed == "공립 유･･････초 — 학 교 상 징 · 가가가 · 100,000원 · OOO"
