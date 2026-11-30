@@ -661,7 +661,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                       {[
                         ['원본 파일명', doc.fileName],
                         ['파일 포맷 / 크기', `${doc.fileFormat.toUpperCase()} · ${doc.fileSizeKB.toLocaleString()} KB (${doc.pageCount}쪽)`],
-                        ['저장 경로 (D1 / R2)', doc.gcsPath],
+                        [doc.gcsPath.startsWith('r2://') ? 'R2 저장 경로' : 'D1 저장 경로', doc.gcsPath],
                         ['SHA-256 해시 (앞 8자리)', doc.sha256Short],
                         ['텍스트 추출 / PDF 변환', `${doc.textExtracted ? '본문 추출 완료' : '미추출'} · ${doc.pdfConverted ? 'PDF 변환본 생성 완료' : '미변환'}`],
                         ['변환 파이프라인 엔진', doc.extractionEngine],

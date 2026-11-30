@@ -83,7 +83,7 @@ export const Header: React.FC<HeaderProps> = ({
           <span
             title={
               backendHealth
-                ? `${backendHealth.runtime === 'cloudflare-workers' ? 'D1' : 'Firestore'}: ${backendHealth.modes.d1 ?? backendHealth.modes.firestore} | R2: ${backendHealth.modes.r2 ?? 'unconfigured'} | Gemini: ${backendHealth.modes.geminiFileSearch} | 법령API: ${backendHealth.modes.lawApi} | 텔레그램: ${backendHealth.modes.telegram}`
+                ? `${backendHealth.runtime === 'cloudflare-workers' ? 'D1' : 'Firestore'}: ${backendHealth.modes.d1 ?? backendHealth.modes.firestore} | ${backendHealth.modes.r2 === 'live' ? 'R2: live' : '저장소: D1 프록시'} | Gemini: ${backendHealth.modes.geminiFileSearch} | 법령API: ${backendHealth.modes.lawApi} | 텔레그램: ${backendHealth.modes.telegram}`
                 : undefined
             }
             className={`hidden sm:inline-flex items-center gap-1.5 rounded px-2 py-0.5 text-[11px] font-medium ${

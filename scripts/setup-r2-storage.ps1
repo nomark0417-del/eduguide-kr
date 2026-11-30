@@ -13,15 +13,39 @@ $AccountId = '00423d3d0067ff80d32dcb897808adf4'
 
 Write-Host '=== Cloudflare R2 원본 바이너리 캐시 스토리지 설정 ===' -ForegroundColor Cyan
 
-# 1. R2 활성화 여부 확인
-$bucketListOut = (& npx wrangler r2 bucket list 2>&1 | Out-String)
-if ($LASTEXITCODE -ne 0) {
+# 1. R2 활성화 여부 확인 (PowerShell 5.1 NativeCommandError 방지)
+$prevPref = $ErrorActionPreference
+$r2Exit = 0
+$bucketListOut = ''
+try {
+    $ErrorActionPreference = 'Continue'
+    $rawLines = & npx wrangler r2 bucket list 2>&1
+    $r2Exit = $LASTEXITCODE
+    $bucketListOut = ($rawLines | ForEach-Object { $_.ToString() }) -join "`n"
+}
+finally {
+    $ErrorActionPreference = $prevPref
+}
+
+if ($r2Exit -ne 0) {
+    if ($bucketListOut -match '10042|enable R2') {
+        Write-Host ''
+        Write-Host '[정상 안내] Cloudflare R2가 비활성 상태입니다(카드 등록 필요). R2 없이도 오류 없이 정상 운영 중입니다.' -ForegroundColor Green
+        Write-Host '  - 현재 동작 모드 : D1 풀텍스트 검색 · 원본 스트리밍 프록시 · 해외 차단 기관 7초 타임아웃 추출본 폴백' -ForegroundColor Gray
+        try {
+            $health = Invoke-RestMethod -Uri "$($WorkerUrl.TrimEnd('/'))/health" -TimeoutSec 10
+            Write-Host "  - 프로덕션 점검  : /health status=$($health.status), d1=$($health.modes.d1), gemini=$($health.modes.geminiFileSearch), lawApi=$($health.modes.lawApi)" -ForegroundColor Cyan
+        }
+        catch {
+            # /health 확인 실패 시에도 R2 미활성 안내는 정상 종료
+        }
+        Write-Host ''
+        Write-Host "  ※ 추후 R2(월 10GB 무료)를 사용하려면 https://dash.cloudflare.com/$AccountId/r2/overview 에서 활성화 후 이 스크립트를 다시 실행하세요." -ForegroundColor DarkGray
+        exit 0
+    }
+
     Write-Host ''
-    Write-Host '[조치 필요] Cloudflare 계정에서 R2 서비스가 아직 활성화되지 않았습니다.' -ForegroundColor Yellow
-    Write-Host "  1) Cloudflare 대시보드 접속: https://dash.cloudflare.com/$AccountId/r2/overview"
-    Write-Host '  2) R2 약관 동의 및 활성화 (월 10GB 저장 · 송신 트래픽 $0 무료)'
-    Write-Host '  3) 활성화 완료 후 이 스크립트(.\scripts\setup-r2-storage.ps1)를 다시 실행하세요.'
-    Write-Host ''
+    Write-Host '[오류] R2 버킷 목록 조회에 실패했습니다. Cloudflare 로그인/네트워크 상태를 확인해 주세요.' -ForegroundColor Red
     Write-Host $bucketListOut.Trim() -ForegroundColor DarkGray
     exit 1
 }

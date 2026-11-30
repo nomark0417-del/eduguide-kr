@@ -96,7 +96,8 @@ npm --prefix web run build
      .\scripts\register-daily-crawl-task.ps1 -Time 08:30
      ```
 - **수동 Python 대량 본문 수집:** `.\scripts\run-python-bulk-crawl.ps1` (`-Agencies`, `-MaxPages`, `-MaxDocsPerAgency`, `-MaxFileMb`, `-BackfillR2` 지원).
-- **Cloudflare R2 원본 바이너리 캐시 (선택 활성화):** Cloudflare 대시보드에서 R2를 활성화(월 10GB · 송신 트래픽 무료)한 뒤 `.\scripts\setup-r2-storage.ps1`을 실행하면 `eduguide-files` 버킷 생성, `wrangler.jsonc` 바인딩 활성화, Worker 배포 및 기존 문서 원본 바이너리 R2 백필이 자동 진행됩니다.
+- **기본 무료 저장/서빙 모드 (R2 미사용):** 별도 카드 등록이나 Cloudflare R2 활성화 없이도 **D1 풀텍스트 저장 · 기관 원본 스트리밍 프록시 · 해외 차단 기관 7초 타임아웃 본문 텍스트 폴백**으로 모든 검색·미리보기·다운로드·일일 자동 수집 기능이 오류 없이 동작합니다.
+- **Cloudflare R2 원본 바이너리 캐시 (선택 활성화):** 추후 R2를 활성화(결제 수단 등록 후 월 10GB 무료 구간)해 사용하려는 경우에만 `.\scripts\setup-r2-storage.ps1`을 실행하면 `eduguide-files` 버킷 생성, `wrangler.jsonc` 바인딩 활성화, Worker 배포 및 기존 문서 원본 R2 백필이 자동 진행됩니다(미활성 상태에서 실행 시 오류 없이 현재 D1 모드로 안전 종료).
 - **배포 워크플로:** `.github/workflows/deploy.yml`
   - `main` 브랜치 `push` / `pull_request` / 수동(`workflow_dispatch`) 실행 시 `verify` 잡이 Worker/Web 타입체크·테스트·프로덕션 빌드 및 Wrangler 드라이런 번들 검증을 수행합니다.
   - `main` 브랜치 `push` 및 수동 실행 시 `deploy` 잡이 `CLOUDFLARE_API_TOKEN`·`CLOUDFLARE_ACCOUNT_ID` 시크릿으로 원격 D1 마이그레이션(`eduguide-db --remote`), Worker 배포, `/health` 라이브 점검까지 자동 실행합니다.

@@ -272,9 +272,14 @@ async def run_bulk_sync(
                         and not is_preview_or_html_url(s_url)
                     ):
                         r2_backfill_candidates.append(doc)
+            storage_detail = (
+                f"R2백필후보 {len(r2_backfill_candidates)}건, R2={'live' if r2_enabled else 'off'}"
+                if (r2_enabled or backfill_r2)
+                else "저장모드=D1+원본프록시"
+            )
             print(
                 f"[사전 조회] 원격 D1 기존 문서 {len(existing_by_url)}건 확인 "
-                f"(메타전용 {len(metadata_only_docs)}건, R2백필후보 {len(r2_backfill_candidates)}건, R2={'live' if r2_enabled else 'off'})",
+                f"(메타전용 {len(metadata_only_docs)}건, {storage_detail})",
                 flush=True,
             )
         except Exception as exc:
@@ -553,12 +558,17 @@ async def run_bulk_sync(
                         r2_failed_count += 1
                         print(f"  [R2 백필 오류] {doc_id} -> {exc}", flush=True)
 
+    r2_summary_line = (
+        f"  - R2 바이너리 업로드: 성공 {r2_uploaded_count}건, 실패 {r2_failed_count}건\n"
+        if (r2_enabled or backfill_r2)
+        else ""
+    )
     print(
         f"\n=== Python 본문 대량 수집 완료 ===\n"
         f"  - 탐색 첨부파일: {len(discovered)}건 (신규/보강 대상 {len(prepared_docs)}건, 기존보강 {upgraded_candidates}건)\n"
         f"  - 본문 텍스트 추출 성공: {extracted_count}/{len(prepared_docs)}건\n"
         f"  - D1 반영 결과: 적재 {total_upserted}건, 자동폐지 {total_superseded}건, 거부 {total_rejected}건\n"
-        f"  - R2 바이너리 업로드: 성공 {r2_uploaded_count}건, 실패 {r2_failed_count}건\n"
+        f"{r2_summary_line}"
         f"  - 건너뜀/오류: 기존 본문중복 {skipped_fulltext}건, 포맷미지원 {skipped_unsupported}건, 다운로드오류 {download_errors}건, 게시판오류 {len(crawl_errors)}건\n"
         f"  - 현재 원격 D1 전체 문서 수: {last_total_docs}건",
         flush=True,
