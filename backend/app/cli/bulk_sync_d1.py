@@ -180,31 +180,44 @@ async def run_bulk_sync(
 
     print(
         f"=== Python 대량 본문 수집 및 D1 동기화 시작 "
-        f"(대상 {len(target_agency_ids)}개 기관, 게시판당 최대 {max_pages}p, 기관당 {max_docs_per_agency}건, dryRun={dry_run}) ==="
+        f"(대상 {len(target_agency_ids)}개 기관, 게시판당 최대 {max_pages}p, 기관당 {max_docs_per_agency}건, dryRun={dry_run}) ===",
+        flush=True,
     )
 
     existing_by_url: Dict[str, Dict[str, str]] = {}
+    existing_agency_ids: set[str] = set()
     async with httpx.AsyncClient(timeout=25.0) as client:
         try:
             r = await client.get(f"{base_url}/api/guidelines?activeOnly=false")
             if r.status_code == 200:
                 for doc in r.json():
+                    aid = str(doc.get("agencyId") or "").strip()
+                    if aid:
+                        existing_agency_ids.add(aid)
                     s_url = str(doc.get("sourceUrl") or "")
                     if s_url:
                         existing_by_url[s_url] = {
                             "id": str(doc.get("id") or ""),
                             "engine": str(doc.get("extractionEngine") or ""),
                         }
-            print(f"[사전 조회] 원격 D1 기존 문서 {len(existing_by_url)}건 확인")
+            print(f"[사전 조회] 원격 D1 기존 문서 {len(existing_by_url)}건 확인", flush=True)
         except Exception as exc:
-            print(f"[경고] 원격 기존 문서 목록 조회 실패(계속 진행): {exc}")
+            print(f"[경고] 원격 기존 문서 목록 조회 실패(계속 진행): {exc}", flush=True)
 
     crawler = PortalCrawler(timeout_seconds=15.0)
+
+    def _on_agency_done(aid: str, count: int, err_count: int) -> None:
+        print(
+            f"  [탐색 진행] {aid}: 첨부 {count}건 발견 (오류 {err_count}건)",
+            flush=True,
+        )
+
     discovered, blocked_urls, crawl_errors = await crawler.discover_agency_files(
         agency_ids=target_agency_ids,
         max_docs_per_agency=max_docs_per_agency,
         max_pages_per_board=max_pages,
         delay_seconds=delay,
+        on_agency_done=_on_agency_done,
     )
 
     per_agency_disc: Dict[str, int] = {}
@@ -213,10 +226,11 @@ async def run_bulk_sync(
 
     print(
         f"[탐색 완료] 총 {len(discovered)}건 첨부파일 발견 "
-        f"(차단 {len(blocked_urls)}건, 게시판 오류 {len(crawl_errors)}건)"
+        f"(차단 {len(blocked_urls)}건, 게시판 오류 {len(crawl_errors)}건)",
+        flush=True,
     )
     for aid in target_agency_ids:
-        print(f"  - {aid}: 발견 {per_agency_disc.get(aid, 0)}건")
+        print(f"  - {aid}: 발견 {per_agency_disc.get(aid, 0)}건", flush=True)
 
     if dry_run:
         return 0
@@ -245,11 +259,15 @@ async def run_bulk_sync(
                     item.file_url,
                     fallback_format=item.file_format,
                     max_file_bytes=max_file_bytes,
+                    referer=item.board_url,
                 )
             )
         except Exception as exc:
             download_errors += 1
-            print(f"  [다운로드 실패 {idx}/{len(discovered)}] {item.agency_id} {item.title[:30]} -> {exc}")
+            print(
+                f"  [다운로드 실패 {idx}/{len(discovered)}] {item.agency_id} {item.title[:30]} -> {exc}",
+                flush=True,
+            )
             continue
 
         if not detected_fmt or detected_fmt.lower().lstrip(".") not in {"hwpx", "hwp", "pdf"}:
@@ -270,13 +288,15 @@ async def run_bulk_sync(
         mode_tag = "보강" if existing_id else "신규"
         print(
             f"  [추출 {idx}/{len(discovered)}] [{mode_tag}] {doc.agency_id} · {doc.file_name[:35]} "
-            f"({doc.file_format.upper()}, {doc.page_count}p, engine={doc.extraction_engine}, sections={len(doc.sections)})"
+            f"({doc.file_format.upper()}, {doc.page_count}p, engine={doc.extraction_engine}, sections={len(doc.sections)})",
+            flush=True,
         )
 
     if not prepared_docs:
         print(
             f"[완료] 업로드할 신규/보강 문서가 없습니다. "
-            f"(기존 본문보유 건너뜀 {skipped_fulltext}건, 포맷미지원 {skipped_unsupported}건, 다운로드 오류 {download_errors}건)"
+            f"(기존 본문보유 건너뜀 {skipped_fulltext}건, 포맷미지원 {skipped_unsupported}건, 다운로드 오류 {download_errors}건)",
+            flush=True,
         )
         return 0
 
@@ -288,12 +308,13 @@ async def run_bulk_sync(
     total_chunks = (len(prepared_docs) + chunk_size - 1) // chunk_size
 
     now_kst = dt.datetime.now(KST_TZ)
+    covered_agencies = len(existing_agency_ids | {d.agency_id for d in prepared_docs})
     final_summary = CrawlBatchSummary(
         batchId=f"pybulk-{now_kst.strftime('%Y-%m-%d-%H%M%S')}",
         scheduledCron="매일 03:00 (KST) · 6개 기관 순환 + Python 본문 대량 수집",
         lastRunAt=now_kst.strftime("%Y-%m-%d %H:%M KST"),
         nextRunAt=_compute_next_daily_kst_0300(now_kst),
-        agenciesCovered=len({d.agency_id for d in prepared_docs}),
+        agenciesCovered=covered_agencies,
         totalAgencies=len(AGENCIES),
         publicOnlyVerified=(len(blocked_urls) == 0),
         gcsBucket="d1://eduguide-db (Python Full-Text Sync)",
@@ -326,6 +347,7 @@ async def run_bulk_sync(
                 print(
                     f"[오류] D1 일괄 적재 실패 (배치 {chunk_idx + 1}/{total_chunks}, HTTP {resp.status_code}): {resp.text[:300]}",
                     file=sys.stderr,
+                    flush=True,
                 )
                 return 1
             res_json = resp.json()
@@ -335,7 +357,8 @@ async def run_bulk_sync(
             last_total_docs = int(res_json.get("totalDocs", last_total_docs))
             print(
                 f"[D1 적재 배치 {chunk_idx + 1}/{total_chunks}] "
-                f"적재 {res_json.get('upserted', 0)}건, 자동폐지 {res_json.get('supersededCount', 0)}건"
+                f"적재 {res_json.get('upserted', 0)}건, 자동폐지 {res_json.get('supersededCount', 0)}건",
+                flush=True,
             )
 
     print(
@@ -344,7 +367,8 @@ async def run_bulk_sync(
         f"  - 본문 텍스트 추출 성공: {extracted_count}/{len(prepared_docs)}건\n"
         f"  - D1 반영 결과: 적재 {total_upserted}건, 자동폐지 {total_superseded}건, 거부 {total_rejected}건\n"
         f"  - 건너뜀/오류: 기존 본문중복 {skipped_fulltext}건, 포맷미지원 {skipped_unsupported}건, 다운로드오류 {download_errors}건, 게시판오류 {len(crawl_errors)}건\n"
-        f"  - 현재 원격 D1 전체 문서 수: {last_total_docs}건"
+        f"  - 현재 원격 D1 전체 문서 수: {last_total_docs}건",
+        flush=True,
     )
     return 0
 

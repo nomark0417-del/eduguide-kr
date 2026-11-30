@@ -33,18 +33,22 @@ export const AGENCY_BOARD_URLS: Record<string, string[]> = {
     'https://www.dje.go.kr/boardCnts/list.do?boardID=1048&m=010203&s=dje',
   ],
   ulsan: [
-    'https://www.use.go.kr/sub/info.do?m=040101',
+    'https://use.go.kr/user/bbs/BD_selectBbsList.do?q_bbsSn=1940',
+    'https://use.go.kr/user/bbs/BD_selectBbsList.do?q_bbsSn=1913',
   ],
   sejong: [
     'https://www.sje.go.kr/sje/na/ntt/selectNttList.do?mi=52508&bbsId=118',
     'https://www.sje.go.kr/sje/na/ntt/selectNttList.do?mi=52629&bbsId=2001',
   ],
   gyeonggi: [
+    'https://www.goe.go.kr/goe/na/ntt/selectNttList.do?mi=10961&bbsId=2675',
+    'https://www.goe.go.kr/goe/na/ntt/selectNttList.do?mi=10275&bbsId=1965',
     'https://www.goe.go.kr/goe/na/ntt/selectNttList.do?mi=10081&bbsId=1913',
-    'https://www.goe.go.kr/goe/na/ntt/selectNttList.do?mi=10052&bbsId=1894',
   ],
   gangwon: [
-    'https://www.gwe.go.kr/promotion/bbs/list.do?key=bTI2MTEwMjkzMzg2NjA=&bbsCtgrySn=154',
+    'https://www.gwe.go.kr/main/bbs/list.do?key=bTIzMDcyMTExOTg1NTA=',
+    'https://www.gwe.go.kr/main/bbs/list.do?key=bTIzMDcyMTExOTkwNzI=',
+    'https://www.gwe.go.kr/main/bbs/list.do?key=bTIzMDcyMTA1MjQxOTY=',
   ],
   chungbuk: [
     'https://www.cbe.go.kr/cbe/na/ntt/selectNttList.do?mi=11798&bbsId=1723',
@@ -57,8 +61,9 @@ export const AGENCY_BOARD_URLS: Record<string, string[]> = {
     'https://www.jbe.go.kr/board/list.jbe?boardId=BBS_0000648&menuCd=DOM_000000107008001000',
   ],
   jeonnam: [
+    'https://www.jge.go.kr/open/na/ntt/selectNttList.do?mi=554&bbsId=298',
+    'https://www.jge.go.kr/main/na/ntt/selectNttList.do?mi=314&bbsId=140',
     'https://www.jge.go.kr/main/na/ntt/selectNttList.do?mi=1463&bbsId=627',
-    'https://www.jge.go.kr/main/na/ntt/selectNttList.do?mi=1561&bbsId=652',
   ],
   gyeongbuk: [
     'https://www.gbe.kr/main/na/ntt/selectNttList.do?mi=3432&bbsId=1875',

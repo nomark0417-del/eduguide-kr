@@ -163,12 +163,20 @@ async function handleApiRequest(
 
     const isProxyableOriginal =
       doc.extractionEngine.startsWith('cf-workers') ||
+      doc.gcsPath.startsWith('d1://eduguide-db/python-bulk/') ||
       (doc.sourceChannel === 'open_go_kr_full' && Boolean(doc.pdfGcsPath));
 
     if (isProxyableOriginal) {
       try {
         const safeUrl = assertPublicUrl(doc.sourceUrl);
-        const upstream = await fetch(safeUrl, { redirect: 'follow' });
+        const originReferer = `${new URL(safeUrl).origin}/`;
+        const upstream = await fetch(safeUrl, {
+          redirect: 'follow',
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; EduGuidePublicCrawler/1.0)',
+            Referer: originReferer,
+          },
+        });
         if (upstream.ok && upstream.body) {
           assertPublicUrl(upstream.url || safeUrl);
           const contentType =
@@ -213,7 +221,9 @@ async function handleApiRequest(
     const candidatePdfUrl =
       doc.pdfGcsPath && /^https?:\/\//i.test(doc.pdfGcsPath)
         ? doc.pdfGcsPath
-        : doc.extractionEngine.startsWith('cf-workers') && doc.fileFormat === 'pdf'
+        : (doc.extractionEngine.startsWith('cf-workers') ||
+              doc.gcsPath.startsWith('d1://eduguide-db/python-bulk/')) &&
+            doc.fileFormat === 'pdf'
           ? doc.sourceUrl
           : null;
 
@@ -226,9 +236,14 @@ async function handleApiRequest(
 
     try {
       const safePdfUrl = assertPublicUrl(candidatePdfUrl);
+      const originReferer = `${new URL(safePdfUrl).origin}/`;
       const upstream = await fetch(safePdfUrl, {
         method,
         redirect: 'follow',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; EduGuidePublicCrawler/1.0)',
+          Referer: originReferer,
+        },
       });
       if (!upstream.ok) {
         return jsonResponse(

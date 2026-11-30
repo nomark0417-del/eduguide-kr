@@ -1,15 +1,19 @@
 import io
+import ssl
 import zipfile
 
+import httpx
 import pytest
 
 from app.crawlers.open_go_kr_client import OpenGoKrClient
 from app.crawlers.portal_crawler import (
+    build_crawler_ssl_context,
     detect_format_from_bytes,
     extract_attachment_links_from_detail_html,
     extract_links_from_html,
     extract_post_links_from_html,
     extract_year_and_effective_date,
+    fetch_with_session_retry,
     parse_content_disposition_filename,
 )
 from app.parsers.document_extractor import clean_extracted_text, extract_document_bytes
@@ -311,3 +315,141 @@ def test_korean_edu_cms_families_extraction() -> None:
     assert len(seoul_files) == 1
     assert seoul_files[0].file_format == "pdf"
     assert "ND_fileDownload.do" in seoul_files[0].file_url
+
+
+def test_gofldown_xfreeuploader_gwe_and_mojibake_headers() -> None:
+    # 1. goFileDown on Chungbuk (/comm/) with .xlsx skipped and .hwp kept
+    cbe_html = """
+    <html><body>
+      <script>
+        function goFileDown(dwldUrl){
+          $("#nttViewForm").attr("action", "/comm/nttFileDownload.do?fileKey="+dwldUrl).submit();
+        }
+      </script>
+      <a href="javaScript:goFileDown('key_xlsx');" title="수감자료.xlsx 다운로드">수감자료.xlsx</a>
+      <a href="javaScript:goFileDown('key_hwp');" title="우수사례및제도개선사항.hwp 다운로드">우수사례및제도개선사항.hwp</a>
+    </body></html>
+    """
+    cbe_files = extract_attachment_links_from_detail_html(
+        cbe_html,
+        "https://www.cbe.go.kr/cbe/na/ntt/selectNttInfo.do?mi=11798&bbsId=1723&nttSn=571952",
+        "chungbuk",
+        "충북교육청 공개 자료실",
+        post_title="종합감사 서식",
+    )
+    assert len(cbe_files) == 1
+    assert cbe_files[0].file_url == "https://www.cbe.go.kr/comm/nttFileDownload.do?fileKey=key_hwp"
+    assert cbe_files[0].file_format == "hwp"
+    assert cbe_files[0].file_name == "우수사례및제도개선사항.hwp"
+
+    # 2. goFileDown on Gyeonggi (/goe/na/ntt/comm/) with truncated anchor text using title attr
+    goe_html = """
+    <html><body>
+      <script>
+        function goFileDown(dwldUrl){
+          $("#nttViewForm").attr("action", "/goe/na/ntt/comm/nttFileDownload.do?fileKey="+dwldUrl).submit();
+        }
+      </script>
+      <a href="javaScript:goFileDown('3f402247');" title="[별지 제1호서식] 면책심사 신청 안내문(경기도교육청).hwp 다운로드">[별지 제1호서식] 면책심사 신청 안내문(경기도교육청</a>
+    </body></html>
+    """
+    goe_files = extract_attachment_links_from_detail_html(
+        goe_html,
+        "https://www.goe.go.kr/goe/na/ntt/selectNttInfo.do?mi=10081&bbsId=1913&nttSn=1055855",
+        "gyeonggi",
+        "경기교육청 공개 자료실",
+    )
+    assert len(goe_files) == 1
+    assert goe_files[0].file_url == "https://www.goe.go.kr/goe/na/ntt/comm/nttFileDownload.do?fileKey=3f402247"
+    assert goe_files[0].file_format == "hwp"
+    assert goe_files[0].file_name == "[별지 제1호서식] 면책심사 신청 안내문(경기도교육청).hwp"
+
+    # 3. goFileDown on Sejong prefers /common/nttFileDownload.do when /common/ appears in HTML
+    sje_html = """
+    <html><body>
+      <script>
+        function goFileDown(dwldUrl){
+          $("#nttViewForm").attr("action", "/comm/nttFileDownload.do?fileKey="+dwldUrl).submit();
+        }
+      </script>
+      <a href="javaScript:goFileDown('6efb6e77');" title="세종 민원편람.hwpx 다운로드">세종 민원편람.hwpx</a>
+      <a href="/common/nttFileDownload.do?fileKey=0dcd1e9e">누리집 안내서</a>
+    </body></html>
+    """
+    sje_files = extract_attachment_links_from_detail_html(
+        sje_html,
+        "https://www.sje.go.kr/sje/na/ntt/selectNttInfo.do?mi=52508&bbsId=118&nttSn=3073140",
+        "sejong",
+        "세종교육청 공개 자료실",
+    )
+    assert sje_files[0].file_url == "https://www.sje.go.kr/common/nttFileDownload.do?fileKey=6efb6e77"
+    assert sje_files[0].file_format == "hwpx"
+
+    # 4. Jeonnam xFreeUploader fileAttachAddTxt with parentheses in filename
+    jge_html = """
+    <html><body><script>
+      wFileUpload.fileAttachAddTxt("전남 상장 심사 지침(2026. 3. 6.).pdf","/upload/open/na/bbs_298/doc_1.pdf","123456");
+    </script></body></html>
+    """
+    jge_files = extract_attachment_links_from_detail_html(
+        jge_html,
+        "https://www.jge.go.kr/open/na/ntt/selectNttInfo.do?mi=554&bbsId=298&nttSn=5170811",
+        "jeonnam",
+        "전남교육청 공개 자료실",
+        post_title="각종 교육행사 상장 심사 지침",
+    )
+    assert len(jge_files) == 1
+    assert jge_files[0].file_url == "https://www.jge.go.kr/upload/open/na/bbs_298/doc_1.pdf"
+    assert jge_files[0].file_name == "전남 상장 심사 지침(2026. 3. 6.).pdf"
+    assert jge_files[0].file_format == "pdf"
+
+    # 5. Gangwon /main/bbs/list.do goView('<bbsSn>', '<stype>') skips secret posts ('Y', 'E')
+    gwe_list_html = """
+    <html><body>
+      <a href="#none" onclick="goView('58280', 'N');">2026 나이스 사용자 매뉴얼</a>
+      <a href="#none" onclick="goView('58281', 'Y');">비밀글 테스트</a>
+      <a href="#none" onclick="goView('58282', 'E');">접근제한 테스트</a>
+    </body></html>
+    """
+    gwe_posts = extract_post_links_from_html(
+        gwe_list_html,
+        "https://www.gwe.go.kr/main/bbs/list.do?key=bTIzMDcyMTExOTg1NTA=",
+    )
+    assert len(gwe_posts) == 1
+    assert gwe_posts[0][0] == "https://www.gwe.go.kr/main/bbs/view.do?key=bTIzMDcyMTExOTg1NTA%3D&bbsSn=58280"
+    assert gwe_posts[0][1] == "2026 나이스 사용자 매뉴얼"
+
+    # 6. Mojibake UTF-8-as-Latin-1 and doubled quotes Content-Disposition decoding
+    mojibake_cd = 'attachment; filename=""' + "학생맞춤통합지원(안내).pdf".encode("utf-8").decode("latin-1") + '""'
+    assert parse_content_disposition_filename(mojibake_cd) == "학생맞춤통합지원(안내).pdf"
+
+    # 7. Strict TLS context includes AIA intermediate certificates
+    ssl_ctx = build_crawler_ssl_context()
+    assert isinstance(ssl_ctx, ssl.SSLContext)
+
+
+@pytest.mark.anyio
+async def test_fetch_with_session_retry_clears_cookies_and_recovers_from_400() -> None:
+    calls = 0
+    seen_cookies: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        seen_cookies.append(request.headers.get("cookie", ""))
+        if calls == 1:
+            return httpx.Response(400, text="bad node")
+        return httpx.Response(200, text="ok")
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        client.cookies.set("JSESSIONID", "bad-node-session", domain="www.pen.go.kr")
+        resp = await fetch_with_session_retry(
+            client, "https://www.pen.go.kr/main/na/ntt/selectNttInfo.do?nttSn=1"
+        )
+        assert resp.status_code == 200
+        assert resp.text == "ok"
+        assert calls == 2
+        assert "JSESSIONID=bad-node-session" in seen_cookies[0]
+        assert seen_cookies[1] == ""
+        assert len(client.cookies) == 0

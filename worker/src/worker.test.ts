@@ -252,6 +252,69 @@ describe('Worker security and CMS parsing', () => {
     expect(cleanNttPosts).toHaveLength(1);
     expect(cleanNttPosts[0].url).toContain('selectNttInfo.do');
     expect(cleanNttPosts[0].url).toContain('nttSn=998877');
+
+    // goFileDown (/comm/, /goe/na/ntt/comm/, /common/) and .xlsx filtering
+    const cbeDetail = `
+      <script>function goFileDown(dwldUrl){ $("#nttViewForm").attr("action", "/comm/nttFileDownload.do?fileKey="+dwldUrl).submit(); }</script>
+      <a href="javaScript:goFileDown('k1');" title="표.xlsx 다운로드">표.xlsx</a>
+      <a href="javaScript:goFileDown('k2');" title="지침.hwp 다운로드">지침.hwp</a>
+    `;
+    const cbeFiles = extractAttachmentLinksFromDetailHtml(
+      cbeDetail,
+      'https://www.cbe.go.kr/cbe/na/ntt/selectNttInfo.do?mi=11798&bbsId=1723&nttSn=1',
+      'chungbuk',
+      '충북교육청 공개 자료실',
+      '종합감사 서식'
+    );
+    expect(cbeFiles).toHaveLength(1);
+    expect(cbeFiles[0].fileUrl).toBe('https://www.cbe.go.kr/comm/nttFileDownload.do?fileKey=k2');
+    expect(cbeFiles[0].fileFormat).toBe('hwp');
+
+    const sjeDetail = `
+      <script>function goFileDown(dwldUrl){ $("#nttViewForm").attr("action", "/comm/nttFileDownload.do?fileKey="+dwldUrl).submit(); }</script>
+      <a href="javaScript:goFileDown('sje1');" title="민원편람.hwpx 다운로드">민원편람.hwpx</a>
+      <a href="/common/nttFileDownload.do?fileKey=footer">누리집 안내서</a>
+    `;
+    const sjeFiles = extractAttachmentLinksFromDetailHtml(
+      sjeDetail,
+      'https://www.sje.go.kr/sje/na/ntt/selectNttInfo.do?mi=52508&bbsId=118&nttSn=2',
+      'sejong',
+      '세종교육청 공개 자료실'
+    );
+    expect(sjeFiles[0].fileUrl).toBe('https://www.sje.go.kr/common/nttFileDownload.do?fileKey=sje1');
+    expect(sjeFiles[0].fileFormat).toBe('hwpx');
+
+    // Jeonnam xFreeUploader
+    const jgeDetail = `<script>wFileUpload.fileAttachAddTxt("전남 지침(2026).pdf","/upload/open/doc.pdf","999");</script>`;
+    const jgeFiles = extractAttachmentLinksFromDetailHtml(
+      jgeDetail,
+      'https://www.jge.go.kr/open/na/ntt/selectNttInfo.do?mi=554&bbsId=298&nttSn=3',
+      'jeonnam',
+      '전남교육청 공개 자료실',
+      '전남 지침'
+    );
+    expect(jgeFiles).toHaveLength(1);
+    expect(jgeFiles[0].fileUrl).toBe('https://www.jge.go.kr/upload/open/doc.pdf');
+    expect(jgeFiles[0].fileName).toBe('전남 지침(2026).pdf');
+
+    // Gangwon /main/bbs/list.do goView('<bbsSn>', '<stype>')
+    const gweList = `
+      <a href="#none" onclick="goView('58280', 'N');">나이스 매뉴얼</a>
+      <a href="#none" onclick="goView('58281', 'Y');">비밀글</a>
+    `;
+    const gwePosts = extractPostLinksFromHtml(
+      gweList,
+      'https://www.gwe.go.kr/main/bbs/list.do?key=bTIzMDcyMTExOTg1NTA='
+    );
+    expect(gwePosts).toHaveLength(1);
+    expect(gwePosts[0].url).toBe('https://www.gwe.go.kr/main/bbs/view.do?key=bTIzMDcyMTExOTg1NTA%3D&bbsSn=58280');
+
+    // Mojibake + doubled quotes Content-Disposition
+    const utf8Bytes = new TextEncoder().encode('학생맞춤통합지원.pdf');
+    const latin1Mojibake = Array.from(utf8Bytes, (b) => String.fromCharCode(b)).join('');
+    expect(
+      parseContentDispositionFilename(`attachment; filename=""${latin1Mojibake}""`)
+    ).toBe('학생맞춤통합지원.pdf');
   });
 
   it('signs and verifies download HMAC tokens and resists tampering or expiration', async () => {
@@ -536,5 +599,79 @@ describe('Worker HTTP routes with memory D1', () => {
     expect(json.rejected).toHaveLength(1);
     expect(json.rejected[0].id).toBe('blocked-internal-doc');
     expect(json.totalDocs).toBeGreaterThanOrEqual(19);
+  });
+
+  it('proxies original binary download with Referer for python-bulk documents', async () => {
+    const env = makeTestEnv();
+    const bulkPayload = {
+      documents: [
+        {
+          id: 'bulk-gwe-2026-12345678',
+          title: '2026 강원 나이스 매뉴얼',
+          agencyId: 'gangwon',
+          category: '학사·교육과정',
+          year: 2026,
+          effectiveDate: '2026-03-01',
+          status: 'active',
+          fileFormat: 'pdf',
+          fileName: 'neis_manual.pdf',
+          fileSizeKB: 512,
+          pageCount: 10,
+          textExtracted: true,
+          pdfConverted: true,
+          extractionEngine: 'pypdf',
+          gcsPath: 'd1://eduguide-db/python-bulk/bulk-gwe-2026-12345678',
+          pdfGcsPath: 'https://www.gwe.go.kr/cmm/fileDown.do?encKey=MTMyNTg1&type=bbs',
+          sha256Short: '12345678',
+          collectedAt: '2026-11-30 16:00 KST',
+          sourceChannel: 'agency_portal',
+          sourceUrl: 'https://www.gwe.go.kr/cmm/fileDown.do?encKey=MTMyNTg1&type=bbs',
+          sourceBoardName: '강원교육청 공개 자료실',
+          summary: '강원 나이스 매뉴얼 요약',
+          tags: ['강원교육청', 'PDF'],
+          sections: [],
+        },
+      ],
+    };
+
+    const upsertResp = await worker.fetch(
+      new Request('https://worker.test/api/admin/guidelines/bulk-upsert', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Crawl-Token': 'crawl-secret-ok',
+        },
+        body: JSON.stringify(bulkPayload),
+      }),
+      env,
+      dummyCtx
+    );
+    expect(upsertResp.status).toBe(200);
+
+    const originalFetch = globalThis.fetch;
+    let capturedReferer = '';
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const hdrs = new Headers(init?.headers);
+      capturedReferer = hdrs.get('Referer') ?? '';
+      return new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/pdf' },
+      });
+    }) as typeof fetch;
+
+    try {
+      const dlResp = await worker.fetch(
+        new Request('https://worker.test/api/guidelines/bulk-gwe-2026-12345678/download'),
+        env,
+        dummyCtx
+      );
+      expect(dlResp.status).toBe(200);
+      expect(dlResp.headers.get('Content-Type')).toBe('application/pdf');
+      expect(capturedReferer).toBe('https://www.gwe.go.kr/');
+      const bytes = new Uint8Array(await dlResp.arrayBuffer());
+      expect(Array.from(bytes)).toEqual([0x25, 0x50, 0x44, 0x46, 0x2d]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

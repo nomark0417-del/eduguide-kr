@@ -4,12 +4,14 @@ import hashlib
 import io
 import logging
 import re
+import ssl
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import Callable, List, Optional
 from urllib.parse import parse_qs, unquote_plus, urlencode, urljoin, urlparse, urlunparse
 
+import certifi
 import httpx
 from bs4 import BeautifulSoup
 
@@ -19,6 +21,31 @@ from app.security import SecurityPolicyError, assert_public_url
 logger = logging.getLogger(__name__)
 
 SUPPORTED_EXTENSIONS = (".hwpx", ".hwp", ".pdf")
+UNSUPPORTED_EXTENSIONS = (
+    ".xlsx",
+    ".xls",
+    ".zip",
+    ".7z",
+    ".rar",
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".gif",
+    ".bmp",
+    ".webp",
+    ".ppt",
+    ".pptx",
+    ".doc",
+    ".docx",
+    ".mp4",
+    ".mp3",
+    ".avi",
+    ".mov",
+    ".csv",
+)
+INTERMEDIATE_PEM_PATH = (
+    Path(__file__).resolve().parent.parent / "data" / "kr_edu_intermediates.pem"
+)
 POST_DETAIL_PATTERNS = (
     "selectnttinfo",
     "bbsview",
@@ -60,6 +87,37 @@ class DiscoveredGuidelineFile:
     effective_date: str = "2026-03-01"
 
 
+def build_crawler_ssl_context() -> ssl.SSLContext:
+    """Create strict TLS verification context with certifi roots plus public Korean edu AIA intermediates."""
+    ctx = ssl.create_default_context(cafile=certifi.where())
+    if INTERMEDIATE_PEM_PATH.exists():
+        ctx.load_verify_locations(cafile=str(INTERMEDIATE_PEM_PATH))
+    return ctx
+
+
+def has_unsupported_extension(text_or_url: str) -> bool:
+    """Return True when text/URL explicitly points to a non-(HWPX/HWP/PDF) attachment format."""
+    if not text_or_url or infer_file_format(text_or_url):
+        return False
+    lower = text_or_url.lower()
+    return any(
+        re.search(rf"{re.escape(ext)}(?:$|[^a-z0-9])", lower)
+        for ext in UNSUPPORTED_EXTENSIONS
+    )
+
+
+def _repair_mojibake_filename(name: str) -> str:
+    """Recover UTF-8 filenames mis-decoded as ISO-8859-1 in Content-Disposition headers."""
+    if name and all(ord(ch) <= 0xFF for ch in name):
+        try:
+            repaired = name.encode("latin-1").decode("utf-8")
+            if repaired != name:
+                return repaired
+        except UnicodeDecodeError:
+            pass
+    return name
+
+
 def infer_file_format(url_or_name: str, content_disposition: str = "") -> Optional[str]:
     candidates = [content_disposition.lower(), url_or_name.lower()]
     for item in candidates:
@@ -86,19 +144,24 @@ def parse_content_disposition_filename(header_val: str) -> Optional[str]:
             decoded = unquote_plus(raw_encoded, encoding=charset, errors="replace")
         except LookupError:
             decoded = unquote_plus(raw_encoded)
-        name = Path(decoded).name.strip().rstrip(";")
+        decoded = _repair_mojibake_filename(decoded)
+        name = Path(decoded).name.strip().strip('"').strip("'").rstrip(";")
         if name:
             return name
 
     std_match = re.search(
-        r'filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)',
+        r'filename\s*=\s*""([^"]+)""|filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\r\n]+)',
         header_val,
         flags=re.IGNORECASE,
     )
     if std_match:
-        raw_name = (std_match.group(1) or std_match.group(2) or "").strip().rstrip(";")
+        raw_name = (
+            std_match.group(1) or std_match.group(2) or std_match.group(3) or ""
+        ).strip().rstrip(";")
+        raw_name = raw_name.strip('"').strip("'")
         decoded = unquote_plus(raw_name)
-        name = Path(decoded).name.strip().rstrip(";")
+        decoded = _repair_mojibake_filename(decoded)
+        name = Path(decoded).name.strip().strip('"').strip("'").rstrip(";")
         if name:
             return name
 
@@ -167,7 +230,7 @@ def extract_links_from_html(
 
     for anchor in soup.find_all("a", href=True):
         href = str(anchor["href"]).strip()
-        if not href or href.startswith(("#", "javascript:")):
+        if not href or href.lower().startswith(("#", "javascript:")):
             continue
 
         abs_url = urljoin(base_url, href)
@@ -225,6 +288,8 @@ def build_paginated_board_url(board_url: str, page: int) -> str:
     if "boardcnts/list" in lower_path:
         qs["page"] = [str(page)]
         qs.setdefault("type", ["default"])
+    elif "/bbs/list.do" in lower_path and "boardcnts/list" not in lower_path:
+        qs["pageIndex"] = [str(page)]
     elif "selectnttlist.do" in lower_path:
         qs["currPage"] = [str(page)]
     elif "bd_selectbbslist.do" in lower_path:
@@ -256,7 +321,8 @@ def extract_post_links_from_html(
     is_ntt_list = "selectnttlist.do" in base_lower
     is_boardcnts_list = "boardcnts/list" in base_lower
     is_bd_list = "bd_selectbbslist.do" in base_lower
-    prefer_native_only = is_ntt_list or is_boardcnts_list or is_bd_list
+    is_bbs_list = "/bbs/list.do" in base_lower and not is_boardcnts_list
+    prefer_native_only = is_ntt_list or is_boardcnts_list or is_bd_list or is_bbs_list
 
     for anchor in soup.find_all("a"):
         href = str(anchor.get("href") or "").strip()
@@ -298,28 +364,60 @@ def extract_post_links_from_html(
             params.append(("opType", "N"))
             candidate_url = urljoin(base_url, f"{detail_path}?{urlencode(params)}")
 
+        # CMS Family 4: Gangwon /bbs/list.do goView('<bbsSn>', '<stype>')
+        elif is_bbs_list and (
+            gwe_match := re.search(
+                r"goView\(\s*['\"]?(\d+)['\"]?\s*(?:,\s*['\"]([^'\"]*)['\"])?",
+                f"{onclick} {href}",
+                flags=re.IGNORECASE,
+            )
+        ):
+            bbs_sn = gwe_match.group(1)
+            stype = (gwe_match.group(2) or "").strip().upper()
+            if stype in {"E", "Y"}:
+                continue
+            is_native = True
+            base_path = parsed_base.path or "/main/bbs/list.do"
+            if re.search(r"list\.do$", base_path, flags=re.IGNORECASE):
+                view_path = re.sub(
+                    r"list\.do$", "view.do", base_path, flags=re.IGNORECASE
+                )
+            else:
+                view_path = "/main/bbs/view.do"
+            gwe_params: List[tuple[str, str]] = []
+            if base_qs.get("key"):
+                gwe_params.append(("key", base_qs["key"][0]))
+            if base_qs.get("bbsCtgrySn"):
+                gwe_params.append(("bbsCtgrySn", base_qs["bbsCtgrySn"][0]))
+            gwe_params.append(("bbsSn", bbs_sn))
+            candidate_url = urljoin(base_url, f"{view_path}?{urlencode(gwe_params)}")
+
         # CMS Family 2: selectNttList.do + data-id="<nttSn>"
         elif is_ntt_list and anchor.get("data-id"):
             if not title:
                 continue
             ntt_sn = str(anchor.get("data-id")).strip()
-            if ntt_sn:
-                is_native = True
-                info_base = re.sub(
-                    r"selectnttlist\.do",
-                    "selectNttInfo.do",
-                    base_url,
-                    flags=re.IGNORECASE,
-                )
-                sep = "&" if "?" in info_base else "?"
-                candidate_url = f"{info_base}{sep}nttSn={ntt_sn}"
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", ntt_sn):
+                continue
+            is_native = True
+            info_base = re.sub(
+                r"selectnttlist\.do",
+                "selectNttInfo.do",
+                base_url,
+                flags=re.IGNORECASE,
+            )
+            sep = "&" if "?" in info_base else "?"
+            candidate_url = f"{info_base}{sep}nttSn={ntt_sn}"
 
         # Standard direct href detail links (BD_selectBbs.do, view.jbe, view.jje, xboard, etc.)
-        elif href and not href.startswith(("#", "javascript:")):
+        elif href and not href.lower().startswith(("#", "javascript:")):
             abs_url = urljoin(base_url, href)
             lower_url = abs_url.lower()
             if not infer_file_format(abs_url):
                 if is_bd_list and "bd_selectbbs.do" in lower_url:
+                    is_native = True
+                    candidate_url = abs_url
+                elif is_bbs_list and "bbs/view.do" in lower_url:
                     is_native = True
                     candidate_url = abs_url
                 else:
@@ -376,36 +474,83 @@ def extract_attachment_links_from_detail_html(
     post_title: str = "",
     limit: int = 5,
 ) -> List[DiscoveredGuidelineFile]:
-    """Extract direct file links, CMS endpoints, and RAONKUPLOAD attachments from detail HTML."""
+    """Extract direct file links, CMS endpoints, goFileDown, RAONKUPLOAD, and xFreeUploader attachments."""
     soup = BeautifulSoup(html, "html.parser")
     discovered: List[DiscoveredGuidelineFile] = []
     seen_urls: set[str] = set()
 
-    for anchor in soup.find_all("a", href=True):
-        href = str(anchor["href"]).strip()
-        if not href or href.startswith(("#", "javascript:")):
-            continue
+    download_prefix = "/comm/nttFileDownload.do?fileKey="
+    gofd_fn_match = re.search(
+        r"function\s+goFileDown[\s\S]{0,400}?[\"']([^\"']*nttFileDownload\.do\?fileKey=)[\"']",
+        html,
+        flags=re.IGNORECASE,
+    )
+    if gofd_fn_match:
+        download_prefix = gofd_fn_match.group(1).strip()
+    if (
+        download_prefix.lower() == "/comm/nttfiledownload.do?filekey="
+        and re.search(r"/common/nttFileDownload\.do\?fileKey=", html, flags=re.IGNORECASE)
+    ):
+        download_prefix = "/common/nttFileDownload.do?fileKey="
 
-        abs_url = urljoin(base_url, href)
-        lower_url = abs_url.lower()
+    for anchor in soup.find_all("a"):
+        href = str(anchor.get("href") or "").strip()
+        onclick = str(anchor.get("onclick") or "").strip()
         text = " ".join(anchor.get_text(" ", strip=True).split())
-        parent_text = (
-            " ".join(anchor.parent.get_text(" ", strip=True).split())
-            if anchor.parent
-            else ""
+        attr_title = " ".join(str(anchor.get("title") or "").split())
+        attr_title_clean = re.sub(r"\s*다운로드\s*$", "", attr_title).strip()
+
+        gofd_call = re.search(
+            r"goFileDown\(\s*['\"]([A-Za-z0-9_-]+)['\"]\s*\)",
+            f"{href} {onclick}",
+            flags=re.IGNORECASE,
         )
 
-        fmt = (
-            infer_file_format(abs_url)
-            or infer_file_format(text)
-            or infer_file_format(parent_text)
-        )
-        is_attachment_endpoint = any(
-            pat in lower_url for pat in ATTACHMENT_ENDPOINT_PATTERNS
-        )
+        if gofd_call:
+            file_key = gofd_call.group(1).strip()
+            abs_url = urljoin(base_url, f"{download_prefix}{file_key}")
+            if has_unsupported_extension(f"{text} {attr_title_clean}"):
+                continue
+            effective_label = (
+                attr_title_clean
+                if (
+                    attr_title_clean
+                    and infer_file_format(attr_title_clean)
+                    and not infer_file_format(text)
+                )
+                else (text or attr_title_clean)
+            )
+            fmt = (
+                infer_file_format(effective_label)
+                or infer_file_format(abs_url)
+            )
+            is_attachment_endpoint = True
+        else:
+            if not href or href.lower().startswith(("#", "javascript:")):
+                continue
 
-        if not fmt and not is_attachment_endpoint:
-            continue
+            abs_url = urljoin(base_url, href)
+            lower_url = abs_url.lower()
+            parent_text = (
+                " ".join(anchor.parent.get_text(" ", strip=True).split())
+                if anchor.parent
+                else ""
+            )
+
+            fmt = (
+                infer_file_format(abs_url)
+                or infer_file_format(text)
+                or infer_file_format(parent_text)
+            )
+            is_attachment_endpoint = any(
+                pat in lower_url for pat in ATTACHMENT_ENDPOINT_PATTERNS
+            )
+
+            if not fmt and not is_attachment_endpoint:
+                continue
+            if not fmt and has_unsupported_extension(f"{text} {abs_url}"):
+                continue
+            effective_label = text
 
         try:
             safe_url = assert_public_url(abs_url)
@@ -420,8 +565,8 @@ def extract_attachment_links_from_detail_html(
         resolved_fmt = fmt or "unknown"
         parsed_path = urlparse(safe_url).path
         raw_name = Path(parsed_path).name
-        if fmt and text and infer_file_format(text):
-            file_name = text
+        if fmt and effective_label and infer_file_format(effective_label):
+            file_name = effective_label
         elif raw_name and any(raw_name.lower().endswith(ext) for ext in SUPPORTED_EXTENSIONS):
             file_name = raw_name
         elif fmt:
@@ -429,7 +574,7 @@ def extract_attachment_links_from_detail_html(
         else:
             file_name = raw_name or f"{agency_id}_attachment"
 
-        clean_text = "" if text.lower() in GENERIC_LINK_LABELS else text
+        clean_text = "" if effective_label.lower() in GENERIC_LINK_LABELS else effective_label
         doc_title = post_title.strip() or clean_text or file_name
         year, effective_date = extract_year_and_effective_date(doc_title, file_name)
 
@@ -490,7 +635,69 @@ def extract_attachment_links_from_detail_html(
         if len(discovered) >= limit:
             break
 
+    # CMS Family 3: xFreeUploader wFileUpload.fileAttachAddTxt("filename.pdf", "/upload/.../doc.pdf", "12345")
+    xfree_matches = re.finditer(
+        r"fileAttachAddTxt\(\s*(['\"])([^'\"]+)\1\s*,\s*(['\"])([^'\"]+)\3",
+        html,
+    )
+    for match in xfree_matches:
+        if len(discovered) >= limit:
+            break
+        orig_filename = match.group(2).strip()
+        upload_path = match.group(4).strip()
+        fmt = infer_file_format(orig_filename) or infer_file_format(upload_path)
+        if not fmt:
+            continue
+
+        abs_url = urljoin(base_url, upload_path)
+        try:
+            safe_url = assert_public_url(abs_url)
+        except SecurityPolicyError as exc:
+            logger.warning("보안 정책으로 차단된 URL 건너뜀 (%s): %s", abs_url, exc)
+            continue
+
+        if safe_url in seen_urls:
+            continue
+        seen_urls.add(safe_url)
+
+        clean_name = Path(orig_filename).name or f"{agency_id}_guideline.{fmt}"
+        doc_title = post_title.strip() or Path(clean_name).stem
+        year, effective_date = extract_year_and_effective_date(doc_title, clean_name)
+
+        discovered.append(
+            DiscoveredGuidelineFile(
+                agency_id=agency_id,
+                board_url=base_url,
+                board_name=board_name,
+                title=doc_title,
+                file_url=safe_url,
+                file_format=fmt,
+                file_name=clean_name,
+                year=year,
+                effective_date=effective_date,
+            )
+        )
+
     return discovered
+
+
+RETRYABLE_SESSION_STATUS_CODES = {400, 500, 502, 503, 504}
+
+
+async def fetch_with_session_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    max_retries: int = 2,
+) -> httpx.Response:
+    """Retry transient 400/5xx responses after clearing sticky session cookies (e.g., bad LB nodes)."""
+    resp = await client.get(url)
+    attempts = 0
+    while resp.status_code in RETRYABLE_SESSION_STATUS_CODES and attempts < max_retries:
+        attempts += 1
+        client.cookies.clear()
+        await asyncio.sleep(0.2)
+        resp = await client.get(url, headers={"Connection": "close"})
+    return resp
 
 
 class PortalCrawler:
@@ -505,6 +712,7 @@ class PortalCrawler:
         max_docs_per_agency: int = 3,
         max_pages_per_board: int = 1,
         delay_seconds: float = 0.0,
+        on_agency_done: Optional[Callable[[str, int, int], None]] = None,
     ) -> tuple[List[DiscoveredGuidelineFile], List[str], List[str]]:
         targets = [
             a for a in AGENCIES if not agency_ids or a["id"] in agency_ids
@@ -513,94 +721,123 @@ class PortalCrawler:
         blocked_urls: List[str] = []
         errors: List[str] = []
         total_pages = max(1, max_pages_per_board)
+        ssl_ctx = build_crawler_ssl_context()
+        semaphore = asyncio.Semaphore(4)
 
-        async with httpx.AsyncClient(
-            timeout=self.timeout_seconds,
-            follow_redirects=True,
-            headers={"User-Agent": CRAWLER_USER_AGENT},
-        ) as client:
-            for agency in targets:
+        async def _crawl_single_agency(
+            agency: dict,
+        ) -> tuple[List[DiscoveredGuidelineFile], List[str], List[str]]:
+            async with semaphore:
                 agency_items: List[DiscoveredGuidelineFile] = []
+                agency_blocked: List[str] = []
+                agency_errors: List[str] = []
                 seen_file_urls: set[str] = set()
 
-                for board_url in agency.get("boardUrls", []):
-                    try:
-                        safe_board = assert_public_url(board_url)
-                    except SecurityPolicyError as exc:
-                        blocked_urls.append(f"{board_url} ({exc})")
-                        continue
-
-                    board_name = f"{agency['name']} 공개 자료실"
-                    seen_post_urls: set[str] = set()
-
-                    for page_num in range(1, total_pages + 1):
-                        if len(agency_items) >= max_docs_per_agency:
-                            break
-                        page_url = build_paginated_board_url(safe_board, page_num)
-                        if delay_seconds > 0 and page_num > 1:
-                            await asyncio.sleep(delay_seconds)
+                async with httpx.AsyncClient(
+                    timeout=self.timeout_seconds,
+                    follow_redirects=True,
+                    verify=ssl_ctx,
+                    headers={"User-Agent": CRAWLER_USER_AGENT},
+                ) as client:
+                    for board_url in agency.get("boardUrls", []):
                         try:
-                            resp = await client.get(page_url)
-                            resp.raise_for_status()
-                        except Exception as exc:
-                            errors.append(f"{agency['id']} ({page_url}): {exc}")
-                            break
+                            safe_board = assert_public_url(board_url)
+                        except SecurityPolicyError as exc:
+                            agency_blocked.append(f"{board_url} ({exc})")
+                            continue
 
-                        found_new_on_page = False
-                        direct_items = extract_links_from_html(
-                            html=resp.text,
-                            base_url=page_url,
-                            agency_id=agency["id"],
-                            board_name=board_name,
-                            limit=max_docs_per_agency - len(agency_items),
-                        )
-                        for item in direct_items:
-                            if item.file_url not in seen_file_urls:
-                                seen_file_urls.add(item.file_url)
-                                agency_items.append(item)
-                                found_new_on_page = True
+                        board_name = f"{agency['name']} 공개 자료실"
+                        seen_post_urls: set[str] = set()
 
-                        if len(agency_items) < max_docs_per_agency:
-                            post_links = extract_post_links_from_html(
+                        for page_num in range(1, total_pages + 1):
+                            if len(agency_items) >= max_docs_per_agency:
+                                break
+                            page_url = build_paginated_board_url(safe_board, page_num)
+                            if delay_seconds > 0 and page_num > 1:
+                                await asyncio.sleep(delay_seconds)
+                            try:
+                                resp = await fetch_with_session_retry(client, page_url)
+                                resp.raise_for_status()
+                            except Exception as exc:
+                                agency_errors.append(f"{agency['id']} ({page_url}): {exc}")
+                                break
+
+                            found_new_on_page = False
+                            direct_items = extract_links_from_html(
                                 html=resp.text,
                                 base_url=page_url,
-                                limit=max_docs_per_agency * 2,
+                                agency_id=agency["id"],
+                                board_name=board_name,
+                                limit=max_docs_per_agency - len(agency_items),
                             )
-                            new_posts = [
-                                (u, t) for (u, t) in post_links if u not in seen_post_urls
-                            ]
-                            for post_url, post_title in new_posts:
-                                seen_post_urls.add(post_url)
-                                found_new_on_page = True
-                                if len(agency_items) >= max_docs_per_agency:
-                                    break
-                                if delay_seconds > 0:
-                                    await asyncio.sleep(delay_seconds)
-                                try:
-                                    detail_resp = await client.get(post_url)
-                                    detail_resp.raise_for_status()
-                                    detail_items = extract_attachment_links_from_detail_html(
-                                        html=detail_resp.text,
-                                        base_url=post_url,
-                                        agency_id=agency["id"],
-                                        board_name=board_name,
-                                        post_title=post_title,
-                                        limit=max_docs_per_agency - len(agency_items),
-                                    )
-                                    for item in detail_items:
-                                        if item.file_url not in seen_file_urls:
-                                            seen_file_urls.add(item.file_url)
-                                            agency_items.append(item)
-                                except Exception as exc:
-                                    errors.append(f"{agency['id']} 상세({post_url}): {exc}")
+                            for item in direct_items:
+                                if item.file_url not in seen_file_urls:
+                                    seen_file_urls.add(item.file_url)
+                                    agency_items.append(item)
+                                    found_new_on_page = True
 
-                        if not found_new_on_page:
+                            if len(agency_items) < max_docs_per_agency:
+                                post_links = extract_post_links_from_html(
+                                    html=resp.text,
+                                    base_url=page_url,
+                                    limit=max_docs_per_agency * 2,
+                                )
+                                new_posts = [
+                                    (u, t) for (u, t) in post_links if u not in seen_post_urls
+                                ]
+                                for post_url, post_title in new_posts:
+                                    seen_post_urls.add(post_url)
+                                    found_new_on_page = True
+                                    if len(agency_items) >= max_docs_per_agency:
+                                        break
+                                    if delay_seconds > 0:
+                                        await asyncio.sleep(delay_seconds)
+                                    try:
+                                        detail_resp = await fetch_with_session_retry(
+                                            client, post_url
+                                        )
+                                        detail_resp.raise_for_status()
+                                        detail_items = extract_attachment_links_from_detail_html(
+                                            html=detail_resp.text,
+                                            base_url=post_url,
+                                            agency_id=agency["id"],
+                                            board_name=board_name,
+                                            post_title=post_title,
+                                            limit=max_docs_per_agency - len(agency_items),
+                                        )
+                                        for item in detail_items:
+                                            if item.file_url not in seen_file_urls:
+                                                seen_file_urls.add(item.file_url)
+                                                agency_items.append(item)
+                                    except Exception as exc:
+                                        agency_errors.append(
+                                            f"{agency['id']} 상세({post_url}): {exc}"
+                                        )
+
+                            if not found_new_on_page:
+                                break
+
+                        if len(agency_items) >= max_docs_per_agency:
                             break
 
-                    if len(agency_items) >= max_docs_per_agency:
-                        break
+                final_items = agency_items[:max_docs_per_agency]
+                logger.info(
+                    "[탐색] %s: 첨부 %d건 발견 (오류 %d건)",
+                    agency["id"],
+                    len(final_items),
+                    len(agency_errors),
+                )
+                if on_agency_done is not None:
+                    on_agency_done(agency["id"], len(final_items), len(agency_errors))
+                return final_items, agency_blocked, agency_errors
 
-                discovered.extend(agency_items[:max_docs_per_agency])
+        results = await asyncio.gather(
+            *(_crawl_single_agency(agency) for agency in targets)
+        )
+        for agency_items, agency_blocked, agency_errors in results:
+            discovered.extend(agency_items)
+            blocked_urls.extend(agency_blocked)
+            errors.extend(agency_errors)
 
         return discovered, blocked_urls, errors
 
@@ -609,14 +846,34 @@ class PortalCrawler:
         file_url: str,
         fallback_format: str = "",
         max_file_bytes: int = 25 * 1024 * 1024,
+        referer: str = "",
     ) -> tuple[bytes, str, Optional[str], Optional[str]]:
         safe_url = assert_public_url(file_url)
+        parsed = urlparse(safe_url)
+        effective_referer = referer.strip() or f"{parsed.scheme}://{parsed.netloc}/"
+        ssl_ctx = build_crawler_ssl_context()
         async with httpx.AsyncClient(
             timeout=30.0,
             follow_redirects=True,
-            headers={"User-Agent": CRAWLER_USER_AGENT},
+            verify=ssl_ctx,
+            headers={
+                "User-Agent": CRAWLER_USER_AGENT,
+                "Referer": effective_referer,
+            },
         ) as client:
             resp = await client.get(safe_url)
+            if (
+                resp.status_code == 404
+                and "/comm/nttfiledownload.do?filekey=" in safe_url.lower()
+            ):
+                fallback_url = re.sub(
+                    r"/comm/nttFileDownload\.do\?fileKey=",
+                    "/common/nttFileDownload.do?fileKey=",
+                    safe_url,
+                    flags=re.IGNORECASE,
+                )
+                safe_fallback = assert_public_url(fallback_url)
+                resp = await client.get(safe_fallback)
             resp.raise_for_status()
             assert_public_url(str(resp.url))
             raw_len_hdr = resp.headers.get("content-length", "").strip()

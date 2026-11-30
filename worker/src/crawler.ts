@@ -20,6 +20,56 @@ import { assertPublicUrl, SecurityPolicyError, sha256HexShort } from './security
 const CRAWLER_USER_AGENT = 'Mozilla/5.0 (compatible; EduGuidePublicCrawler/1.0)';
 const DEFAULT_FETCH_TIMEOUT_MS = 8000;
 const SUPPORTED_EXTENSIONS = ['.hwpx', '.hwp', '.pdf'] as const;
+const UNSUPPORTED_EXTENSIONS = [
+  '.xlsx',
+  '.xls',
+  '.zip',
+  '.7z',
+  '.rar',
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.gif',
+  '.bmp',
+  '.webp',
+  '.ppt',
+  '.pptx',
+  '.doc',
+  '.docx',
+  '.mp4',
+  '.mp3',
+  '.avi',
+  '.mov',
+  '.csv',
+] as const;
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function hasUnsupportedExtension(textOrUrl: string): boolean {
+  if (!textOrUrl || inferFileFormat(textOrUrl)) return false;
+  const lower = textOrUrl.toLowerCase();
+  return UNSUPPORTED_EXTENSIONS.some((ext) =>
+    new RegExp(`${escapeRegExp(ext)}(?:$|[^a-z0-9])`).test(lower)
+  );
+}
+
+function repairMojibakeFilename(name: string): string {
+  if (!name) return name;
+  const bytes = new Uint8Array(name.length);
+  for (let i = 0; i < name.length; i += 1) {
+    const code = name.charCodeAt(i);
+    if (code > 0xff) return name;
+    bytes[i] = code;
+  }
+  try {
+    const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return decoded !== name ? decoded : name;
+  } catch {
+    return name;
+  }
+}
 
 async function fetchWithTimeout(
   url: string,
@@ -151,25 +201,35 @@ export function parseContentDispositionFilename(headerVal: string): string | nul
 
   const rfc5987 = headerVal.match(/filename\*\s*=\s*[^']*'[^']*'\s*([^;]+)/i);
   if (rfc5987 && rfc5987[1]) {
-    const raw = rfc5987[1].trim().replace(/^["']|["']$/g, '').replace(/;+$/, '');
+    const raw = rfc5987[1].trim().replace(/^["']+|["']+$/g, '').replace(/;+$/, '');
     try {
-      const decoded = decodeURIComponent(raw.replace(/\+/g, ' '));
-      const base = decoded.split(/[\\/]/).pop()?.trim().replace(/;+$/, '') ?? '';
+      const decoded = repairMojibakeFilename(decodeURIComponent(raw.replace(/\+/g, ' ')));
+      const base =
+        decoded.split(/[\\/]/).pop()?.trim().replace(/^["']+|["']+$/g, '').replace(/;+$/, '') ?? '';
       if (base) return base;
     } catch {
-      if (raw) return raw;
+      const repaired = repairMojibakeFilename(raw);
+      if (repaired) return repaired;
     }
   }
 
-  const stdMatch = headerVal.match(/filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)/i);
+  const stdMatch = headerVal.match(
+    /filename\s*=\s*""([^"]+)""|filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\r\n]+)/i
+  );
   if (stdMatch) {
-    const raw = (stdMatch[1] ?? stdMatch[2] ?? '').trim().replace(/;+$/, '');
+    const raw = (stdMatch[1] ?? stdMatch[2] ?? stdMatch[3] ?? '')
+      .trim()
+      .replace(/;+$/, '')
+      .replace(/^["']+|["']+$/g, '');
     try {
-      const decoded = decodeURIComponent(raw.replace(/\+/g, ' '));
-      const base = decoded.split(/[\\/]/).pop()?.trim().replace(/;+$/, '') ?? '';
+      const decoded = repairMojibakeFilename(decodeURIComponent(raw.replace(/\+/g, ' ')));
+      const base =
+        decoded.split(/[\\/]/).pop()?.trim().replace(/^["']+|["']+$/g, '').replace(/;+$/, '') ?? '';
       if (base) return base;
     } catch {
-      const base = raw.split(/[\\/]/).pop()?.trim().replace(/;+$/, '') ?? '';
+      const repaired = repairMojibakeFilename(raw);
+      const base =
+        repaired.split(/[\\/]/).pop()?.trim().replace(/^["']+|["']+$/g, '').replace(/;+$/, '') ?? '';
       if (base) return base;
     }
   }
@@ -246,7 +306,8 @@ export function extractLinksFromHtml(
 
   for (const anchor of parseAnchors(html)) {
     const href = (anchor.attrs.href ?? '').trim();
-    if (!href || href.startsWith('#') || href.startsWith('javascript:')) continue;
+    const hrefLower = href.toLowerCase();
+    if (!href || hrefLower.startsWith('#') || hrefLower.startsWith('javascript:')) continue;
 
     let absUrl: string;
     try {
@@ -309,10 +370,12 @@ export function extractPostLinksFromHtml(
   const isNttList = baseLower.includes('selectnttlist.do');
   const isBoardCntsList = baseLower.includes('boardcnts/list');
   const isBdList = baseLower.includes('bd_selectbbslist.do');
-  const preferNativeOnly = isNttList || isBoardCntsList || isBdList;
+  const isBbsList = baseLower.includes('/bbs/list.do') && !isBoardCntsList;
+  const preferNativeOnly = isNttList || isBoardCntsList || isBdList || isBbsList;
 
   for (const anchor of parseAnchors(html)) {
     const href = (anchor.attrs.href ?? '').trim();
+    const hrefLower = href.toLowerCase();
     const onclick = (anchor.attrs.onclick ?? '').trim();
     const title = anchor.text;
     let candidateUrl: string | null = null;
@@ -321,6 +384,13 @@ export function extractPostLinksFromHtml(
     const goViewMatch = `${onclick} ${href}`.match(
       /goView\(\s*['"]?(\d+)['"]?\s*,\s*['"]?(\d+)['"]?/
     );
+    const gweMatch =
+      !goViewMatch && isBbsList
+        ? `${onclick} ${href}`.match(
+            /goView\(\s*['"]?(\d+)['"]?\s*(?:,\s*['"]([^'"]*)['"])?/i
+          )
+        : null;
+
     if (goViewMatch) {
       isNative = true;
       const boardId = goViewMatch[1];
@@ -344,21 +414,39 @@ export function extractPostLinksFromHtml(
       if (mVal) params.set('m', mVal);
       params.set('opType', 'N');
       candidateUrl = new URL(`${detailPath}?${params.toString()}`, baseUrl).toString();
+    } else if (gweMatch) {
+      const bbsSn = gweMatch[1];
+      const stype = (gweMatch[2] ?? '').trim().toUpperCase();
+      if (stype === 'E' || stype === 'Y') continue;
+      isNative = true;
+      const basePath = parsedBase.pathname || '/main/bbs/list.do';
+      const viewPath = /list\.do$/i.test(basePath)
+        ? basePath.replace(/list\.do$/i, 'view.do')
+        : '/main/bbs/view.do';
+      const params = new URLSearchParams();
+      const keyVal = parsedBase.searchParams.get('key');
+      const ctgryVal = parsedBase.searchParams.get('bbsCtgrySn');
+      if (keyVal) params.set('key', keyVal);
+      if (ctgryVal) params.set('bbsCtgrySn', ctgryVal);
+      params.set('bbsSn', bbsSn);
+      candidateUrl = new URL(`${viewPath}?${params.toString()}`, baseUrl).toString();
     } else if (isNttList && anchor.attrs['data-id']) {
       if (!title) continue;
       const nttSn = anchor.attrs['data-id'].trim();
-      if (nttSn) {
-        isNative = true;
-        const infoBase = baseUrl.replace(/selectnttlist\.do/i, 'selectNttInfo.do');
-        const sep = infoBase.includes('?') ? '&' : '?';
-        candidateUrl = `${infoBase}${sep}nttSn=${encodeURIComponent(nttSn)}`;
-      }
-    } else if (href && !href.startsWith('#') && !href.startsWith('javascript:')) {
+      if (!/^[A-Za-z0-9_-]+$/.test(nttSn)) continue;
+      isNative = true;
+      const infoBase = baseUrl.replace(/selectnttlist\.do/i, 'selectNttInfo.do');
+      const sep = infoBase.includes('?') ? '&' : '?';
+      candidateUrl = `${infoBase}${sep}nttSn=${encodeURIComponent(nttSn)}`;
+    } else if (href && !hrefLower.startsWith('#') && !hrefLower.startsWith('javascript:')) {
       try {
         const absUrl = new URL(href, baseUrl).toString();
         const lower = absUrl.toLowerCase();
         if (!inferFileFormat(absUrl)) {
           if (isBdList && lower.includes('bd_selectbbs.do')) {
+            isNative = true;
+            candidateUrl = absUrl;
+          } else if (isBbsList && lower.includes('bbs/view.do')) {
             isNative = true;
             candidateUrl = absUrl;
           } else {
@@ -432,23 +520,70 @@ export function extractAttachmentLinksFromDetailHtml(
   const discovered: DiscoveredGuidelineFile[] = [];
   const seen = new Set<string>();
 
+  let downloadPrefix = '/comm/nttFileDownload.do?fileKey=';
+  const gofdFnMatch = html.match(
+    /function\s+goFileDown[\s\S]{0,400}?["']([^"']*nttFileDownload\.do\?fileKey=)["']/i
+  );
+  if (gofdFnMatch && gofdFnMatch[1]) {
+    downloadPrefix = gofdFnMatch[1].trim();
+  }
+  if (
+    downloadPrefix.toLowerCase() === '/comm/nttfiledownload.do?filekey=' &&
+    /\/common\/nttFileDownload\.do\?fileKey=/i.test(html)
+  ) {
+    downloadPrefix = '/common/nttFileDownload.do?fileKey=';
+  }
+
   for (const anchor of parseAnchors(html)) {
     const href = (anchor.attrs.href ?? '').trim();
-    if (!href || href.startsWith('#') || href.startsWith('javascript:')) continue;
+    const hrefLower = href.toLowerCase();
+    const onclick = (anchor.attrs.onclick ?? '').trim();
+    const attrTitle = (anchor.attrs.title ?? '').replace(/\s+/g, ' ').trim();
+    const attrTitleClean = attrTitle.replace(/\s*다운로드\s*$/, '').trim();
+
+    const gofdCall = `${href} ${onclick}`.match(
+      /goFileDown\(\s*['"]([A-Za-z0-9_-]+)['"]\s*\)/i
+    );
 
     let absUrl: string;
-    try {
-      absUrl = new URL(href, baseUrl).toString();
-    } catch {
-      continue;
-    }
+    let fmt: FileFormat | null;
+    let effectiveLabel: string;
 
-    const lower = absUrl.toLowerCase();
-    const fmt = inferFileFormat(absUrl) ?? inferFileFormat(anchor.text);
-    const isAttachmentEndpoint = ATTACHMENT_ENDPOINT_PATTERNS.some((pat) =>
-      lower.includes(pat)
-    );
-    if (!fmt && !isAttachmentEndpoint) continue;
+    if (gofdCall) {
+      const fileKey = gofdCall[1].trim();
+      try {
+        absUrl = new URL(`${downloadPrefix}${fileKey}`, baseUrl).toString();
+      } catch {
+        continue;
+      }
+      if (hasUnsupportedExtension(`${anchor.text} ${attrTitleClean}`)) {
+        continue;
+      }
+      effectiveLabel =
+        attrTitleClean &&
+        inferFileFormat(attrTitleClean) &&
+        !inferFileFormat(anchor.text)
+          ? attrTitleClean
+          : anchor.text || attrTitleClean;
+      fmt = inferFileFormat(effectiveLabel) ?? inferFileFormat(absUrl);
+    } else {
+      if (!href || hrefLower.startsWith('#') || hrefLower.startsWith('javascript:')) continue;
+
+      try {
+        absUrl = new URL(href, baseUrl).toString();
+      } catch {
+        continue;
+      }
+
+      const lower = absUrl.toLowerCase();
+      fmt = inferFileFormat(absUrl) ?? inferFileFormat(anchor.text);
+      const isAttachmentEndpoint = ATTACHMENT_ENDPOINT_PATTERNS.some((pat) =>
+        lower.includes(pat)
+      );
+      if (!fmt && !isAttachmentEndpoint) continue;
+      if (!fmt && hasUnsupportedExtension(`${anchor.text} ${absUrl}`)) continue;
+      effectiveLabel = anchor.text;
+    }
 
     let safeUrl: string;
     try {
@@ -461,8 +596,8 @@ export function extractAttachmentLinksFromDetailHtml(
 
     const rawName = new URL(safeUrl).pathname.split('/').pop() ?? '';
     let fileName: string;
-    if (fmt && anchor.text && inferFileFormat(anchor.text)) {
-      fileName = anchor.text;
+    if (fmt && effectiveLabel && inferFileFormat(effectiveLabel)) {
+      fileName = effectiveLabel;
     } else if (
       rawName &&
       SUPPORTED_EXTENSIONS.some((ext) => rawName.toLowerCase().endsWith(ext))
@@ -474,9 +609,9 @@ export function extractAttachmentLinksFromDetailHtml(
       fileName = rawName || `${agencyId}_attachment`;
     }
 
-    const cleanText = GENERIC_LINK_LABELS.has(anchor.text.toLowerCase())
+    const cleanText = GENERIC_LINK_LABELS.has(effectiveLabel.toLowerCase())
       ? ''
-      : anchor.text;
+      : effectiveLabel;
     const docTitle = postTitle.trim() || cleanText || fileName;
     const { year, effectiveDate } = extractYearAndEffectiveDate(docTitle, fileName);
 
@@ -540,6 +675,49 @@ export function extractAttachmentLinksFromDetailHtml(
     if (discovered.length >= limit) break;
   }
 
+  const xfreeRe = /fileAttachAddTxt\(\s*(['"])([^'"]+)\1\s*,\s*(['"])([^'"]+)\3/g;
+  let xMatch: RegExpExecArray | null;
+  while (discovered.length < limit && (xMatch = xfreeRe.exec(html)) !== null) {
+    const origFilename = (xMatch[2] ?? '').trim();
+    const uploadPath = (xMatch[4] ?? '').trim();
+    const fmt = inferFileFormat(origFilename) ?? inferFileFormat(uploadPath);
+    if (!fmt) continue;
+
+    let absUrl: string;
+    try {
+      absUrl = new URL(uploadPath, baseUrl).toString();
+    } catch {
+      continue;
+    }
+
+    let safeUrl: string;
+    try {
+      safeUrl = assertPublicUrl(absUrl);
+    } catch {
+      continue;
+    }
+    if (seen.has(safeUrl)) continue;
+    seen.add(safeUrl);
+
+    const cleanName =
+      origFilename.split(/[\\/]/).pop()?.trim() || `${agencyId}_guideline.${fmt}`;
+    const docTitle = postTitle.trim() || cleanName.replace(/\.[^.]+$/, '');
+    const { year, effectiveDate } = extractYearAndEffectiveDate(docTitle, cleanName);
+
+    discovered.push({
+      agencyId,
+      boardUrl: baseUrl,
+      boardName,
+      title: docTitle,
+      fileUrl: safeUrl,
+      fileFormat: fmt,
+      fileName: cleanName,
+      sourceChannel: 'agency_portal',
+      year,
+      effectiveDate,
+    });
+  }
+
   return discovered;
 }
 
@@ -592,33 +770,64 @@ async function probeRemoteAttachmentMeta(
   fileFormat: FileFormat | null;
   fileSizeKB: number;
   shaShort: string;
+  resolvedUrl: string;
 }> {
   const safeUrl = assertPublicUrl(item.fileUrl);
+  let targetUrl = safeUrl;
   let cd = '';
   let contentLength = 0;
   let contentType = '';
   let prefixBytes = new Uint8Array(0);
   let finalUrl = safeUrl;
+  let shouldRetryCommon = false;
+
+  const originReferer = (() => {
+    try {
+      return `${new URL(safeUrl).origin}/`;
+    } catch {
+      return '';
+    }
+  })();
+  const effectiveReferer = item.boardUrl || originReferer;
+  const baseHeaders: Record<string, string> = {
+    'User-Agent': CRAWLER_USER_AGENT,
+    ...(effectiveReferer ? { Referer: effectiveReferer } : {}),
+  };
 
   try {
     const headResp = await fetchWithTimeout(
-      safeUrl,
+      targetUrl,
       {
         method: 'HEAD',
         redirect: 'follow',
-        headers: { 'User-Agent': CRAWLER_USER_AGENT },
+        headers: baseHeaders,
       },
       6000
     );
     if (headResp.ok) {
-      assertPublicUrl(headResp.url || safeUrl);
-      finalUrl = headResp.url || safeUrl;
+      assertPublicUrl(headResp.url || targetUrl);
+      finalUrl = headResp.url || targetUrl;
       cd = headResp.headers.get('content-disposition') ?? '';
       contentType = headResp.headers.get('content-type') ?? '';
       contentLength = Number(headResp.headers.get('content-length') ?? '0') || 0;
+    } else if (
+      headResp.status === 404 &&
+      /\/comm\/nttfiledownload\.do\?filekey=/i.test(targetUrl)
+    ) {
+      shouldRetryCommon = true;
     }
   } catch {
     // Fall through to ranged/aborted GET probe
+  }
+
+  if (shouldRetryCommon) {
+    targetUrl = assertPublicUrl(
+      targetUrl.replace(
+        /\/comm\/nttFileDownload\.do\?fileKey=/i,
+        '/common/nttFileDownload.do?fileKey='
+      )
+    );
+    finalUrl = targetUrl;
   }
 
   let detectedName = parseContentDispositionFilename(cd) ?? item.fileName;
@@ -630,22 +839,43 @@ async function probeRemoteAttachmentMeta(
         ? null
         : item.fileFormat);
 
-  if (!detectedFmt || !cd) {
+  if (!detectedFmt || !cd || shouldRetryCommon) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), DEFAULT_FETCH_TIMEOUT_MS);
     try {
-      const getResp = await fetch(safeUrl, {
+      let getResp = await fetch(targetUrl, {
         method: 'GET',
         redirect: 'follow',
         signal: controller.signal,
         headers: {
-          'User-Agent': CRAWLER_USER_AGENT,
+          ...baseHeaders,
           Range: 'bytes=0-2047',
         },
       });
+      if (
+        getResp.status === 404 &&
+        /\/comm\/nttfiledownload\.do\?filekey=/i.test(targetUrl)
+      ) {
+        await getResp.body?.cancel();
+        targetUrl = assertPublicUrl(
+          targetUrl.replace(
+            /\/comm\/nttFileDownload\.do\?fileKey=/i,
+            '/common/nttFileDownload.do?fileKey='
+          )
+        );
+        getResp = await fetch(targetUrl, {
+          method: 'GET',
+          redirect: 'follow',
+          signal: controller.signal,
+          headers: {
+            ...baseHeaders,
+            Range: 'bytes=0-2047',
+          },
+        });
+      }
       if (getResp.ok) {
-        assertPublicUrl(getResp.url || safeUrl);
-        finalUrl = getResp.url || safeUrl;
+        assertPublicUrl(getResp.url || targetUrl);
+        finalUrl = getResp.url || targetUrl;
         cd = getResp.headers.get('content-disposition') ?? cd;
         contentType = getResp.headers.get('content-type') ?? contentType;
         contentLength =
@@ -695,6 +925,7 @@ async function probeRemoteAttachmentMeta(
     fileFormat: detectedFmt,
     fileSizeKB: contentLength > 0 ? Math.max(1, Math.round(contentLength / 1024)) : 512,
     shaShort,
+    resolvedUrl: finalUrl,
   };
 }
 
@@ -954,10 +1185,23 @@ export async function runCrawlPipeline(
           }
           try {
             outboundFetches += 1;
-            const detailResp = await fetchWithTimeout(post.url, {
+            let detailResp = await fetchWithTimeout(post.url, {
               redirect: 'follow',
               headers: { 'User-Agent': CRAWLER_USER_AGENT },
             });
+            if (
+              (detailResp.status === 400 ||
+                detailResp.status === 502 ||
+                detailResp.status === 503 ||
+                detailResp.status === 504) &&
+              outboundFetches < MAX_OUTBOUND_FETCHES
+            ) {
+              outboundFetches += 1;
+              detailResp = await fetchWithTimeout(post.url, {
+                redirect: 'follow',
+                headers: { 'User-Agent': CRAWLER_USER_AGENT },
+              });
+            }
             if (!detailResp.ok) {
               errors.push(`${agency.id} 상세(${post.url}): HTTP ${detailResp.status}`);
               continue;
@@ -1047,6 +1291,12 @@ export async function runCrawlPipeline(
       },
     ];
 
+    const resolvedUrl = meta.resolvedUrl || item.fileUrl;
+    if (existingSourceUrls.has(resolvedUrl)) {
+      skippedDup += 1;
+      continue;
+    }
+
     const newDoc: GuidelineDocument = {
       id: docId,
       title: item.title,
@@ -1063,11 +1313,11 @@ export async function runCrawlPipeline(
       pdfConverted: meta.fileFormat === 'pdf',
       extractionEngine: 'cf-workers-metadata-crawler',
       gcsPath: `d1://eduguide-db/guidelines/${docId}`,
-      pdfGcsPath: meta.fileFormat === 'pdf' ? item.fileUrl : null,
+      pdfGcsPath: meta.fileFormat === 'pdf' ? resolvedUrl : null,
       sha256Short: meta.shaShort,
       collectedAt: collectedLabel,
       sourceChannel: item.sourceChannel,
-      sourceUrl: item.fileUrl,
+      sourceUrl: resolvedUrl,
       sourceBoardName: item.boardName,
       summary: `${agencyInfo.shortName} 공개 자료실 수집 문서: ${item.title} (${meta.fileName})`,
       tags: [agencyInfo.shortName, category, meta.fileFormat.toUpperCase()],
@@ -1078,6 +1328,7 @@ export async function runCrawlPipeline(
     await applyLifecycleSuperseding(db, newDoc);
     existingHashes.add(meta.shaShort);
     existingSourceUrls.add(item.fileUrl);
+    existingSourceUrls.add(resolvedUrl);
     ingested += 1;
   }
 

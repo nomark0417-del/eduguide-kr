@@ -80,7 +80,10 @@ AGENCIES: List[Dict[str, Any]] = [
         "shortName": "울산교육청",
         "region": "영남",
         "portalUrl": "https://use.go.kr",
-        "boardUrls": ["https://www.use.go.kr/sub/info.do?m=040101"],
+        "boardUrls": [
+            "https://use.go.kr/user/bbs/BD_selectBbsList.do?q_bbsSn=1940",
+            "https://use.go.kr/user/bbs/BD_selectBbsList.do?q_bbsSn=1913",
+        ],
     },
     {
         "id": "sejong",
@@ -100,8 +103,9 @@ AGENCIES: List[Dict[str, Any]] = [
         "region": "수도권",
         "portalUrl": "https://www.goe.go.kr",
         "boardUrls": [
+            "https://www.goe.go.kr/goe/na/ntt/selectNttList.do?mi=10961&bbsId=2675",
+            "https://www.goe.go.kr/goe/na/ntt/selectNttList.do?mi=10275&bbsId=1965",
             "https://www.goe.go.kr/goe/na/ntt/selectNttList.do?mi=10081&bbsId=1913",
-            "https://www.goe.go.kr/goe/na/ntt/selectNttList.do?mi=10052&bbsId=1894",
         ],
     },
     {
@@ -111,7 +115,9 @@ AGENCIES: List[Dict[str, Any]] = [
         "region": "강원·제주",
         "portalUrl": "https://www.gwe.go.kr",
         "boardUrls": [
-            "https://www.gwe.go.kr/promotion/bbs/list.do?key=bTI2MTEwMjkzMzg2NjA=&bbsCtgrySn=154"
+            "https://www.gwe.go.kr/main/bbs/list.do?key=bTIzMDcyMTExOTg1NTA=",
+            "https://www.gwe.go.kr/main/bbs/list.do?key=bTIzMDcyMTExOTkwNzI=",
+            "https://www.gwe.go.kr/main/bbs/list.do?key=bTIzMDcyMTA1MjQxOTY=",
         ],
     },
     {
@@ -152,8 +158,9 @@ AGENCIES: List[Dict[str, Any]] = [
         "region": "호남",
         "portalUrl": "https://www.jne.go.kr",
         "boardUrls": [
+            "https://www.jge.go.kr/open/na/ntt/selectNttList.do?mi=554&bbsId=298",
+            "https://www.jge.go.kr/main/na/ntt/selectNttList.do?mi=314&bbsId=140",
             "https://www.jge.go.kr/main/na/ntt/selectNttList.do?mi=1463&bbsId=627",
-            "https://www.jge.go.kr/main/na/ntt/selectNttList.do?mi=1561&bbsId=652",
         ],
     },
     {

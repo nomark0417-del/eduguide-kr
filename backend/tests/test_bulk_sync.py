@@ -53,6 +53,11 @@ def test_build_paginated_board_url_across_cms_families():
     )
     assert "startPage=2" in jeju_p2
 
+    gwe_p2 = build_paginated_board_url(
+        "https://www.gwe.go.kr/main/bbs/list.do?key=bTIzMDcyMTExOTg1NTA=", 2
+    )
+    assert "pageIndex=2" in gwe_p2
+
 
 def test_extract_post_links_prefers_native_posts_over_nav_and_supports_xboard():
     ntt_html = """
