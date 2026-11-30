@@ -16,7 +16,11 @@ from app.crawlers.portal_crawler import (
     fetch_with_session_retry,
     parse_content_disposition_filename,
 )
-from app.parsers.document_extractor import clean_extracted_text, extract_document_bytes
+from app.parsers.document_extractor import (
+    _decode_hwp_para_text,
+    clean_extracted_text,
+    extract_document_bytes,
+)
 from app.security import SecurityPolicyError, assert_public_url
 
 
@@ -453,3 +457,47 @@ async def test_fetch_with_session_retry_clears_cookies_and_recovers_from_400() -
         assert "JSESSIONID=bad-node-session" in seen_cookies[0]
         assert seen_cookies[1] == ""
         assert len(client.cookies) == 0
+
+
+def test_surrogate_removal_html_rejection_and_cp949_filename_repair() -> None:
+    # 1. Lone UTF-16 surrogates & NUL stripped from extracted text and HWP para decoder
+    assert clean_extracted_text("가\ud83d나\x00다") == "가나다"
+    hwp_payload = (
+        "안녕".encode("utf-16-le")
+        + b"\x00\xd8"  # 0xD800 lone surrogate
+        + "세상".encode("utf-16-le")
+    )
+    decoded = _decode_hwp_para_text(hwp_payload)
+    assert decoded == "안녕세상"
+    decoded.encode("utf-8")
+
+    # 2. detect_format_from_bytes rejects HTML responses regardless of fallback
+    assert detect_format_from_bytes(b"<!DOCTYPE html><html><body>x</body></html>", fallback="pdf") is None
+    assert detect_format_from_bytes(b"   <script>alert(1)</script>", fallback="hwp") is None
+
+    # 3. Preview/HTML viewer URLs skipped while real download.jje / download.jbe kept
+    viewer_html = """
+    <html><body>
+      <a href="/board/download.jje?boardId=BBS_1&fileSid=10">2026_안내.hwp</a>
+      <a href="/board/SynapViewer.jje?boardId=BBS_1&fileSid=10">바로보기</a>
+      <a href="/cmm/preview.do?fileId=1">미리보기</a>
+      <a href="/opengen/xboard/opengen_view.php?id=1">바로보기</a>
+      <a href="/upload/mobileBoard/doc.htm">본문보기</a>
+      <a href="/open/board/download.jbe?boardId=BBS_2&fileSid=20">2026_기록물관리_지침.pdf</a>
+    </body></html>
+    """
+    atts = extract_attachment_links_from_detail_html(
+        viewer_html,
+        "https://www.jje.go.kr/board/view.jje?boardId=BBS_1",
+        "jeju",
+        "제주교육청 공개 자료실",
+        limit=10,
+    )
+    assert [a.file_url for a in atts] == [
+        "https://www.jje.go.kr/board/download.jje?boardId=BBS_1&fileSid=10",
+        "https://www.jje.go.kr/open/board/download.jbe?boardId=BBS_2&fileSid=20",
+    ]
+
+    # 4. CP949-as-Latin-1 mojibake Content-Disposition filename repaired to Korean
+    cp949_latin1 = "붙임1_2026년.hwpx".encode("cp949").decode("latin-1")
+    assert parse_content_disposition_filename(f'attachment; filename="{cp949_latin1}"') == "붙임1_2026년.hwpx"

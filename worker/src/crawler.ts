@@ -65,10 +65,19 @@ function repairMojibakeFilename(name: string): string {
   }
   try {
     const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-    return decoded !== name ? decoded : name;
+    if (decoded !== name) return decoded;
   } catch {
-    return name;
+    // Try EUC-KR / CP949 fallback below
   }
+  try {
+    const decodedKr = new TextDecoder('euc-kr', { fatal: true }).decode(bytes);
+    if (decodedKr !== name && /[\uac00-\ud7a3]/.test(decodedKr)) {
+      return decodedKr;
+    }
+  } catch {
+    // Ignore decode failure
+  }
+  return name;
 }
 
 async function fetchWithTimeout(
@@ -103,10 +112,38 @@ const POST_DETAIL_PATTERNS = [
 const ATTACHMENT_ENDPOINT_PATTERNS = [
   'filedown',
   'download.do',
+  'download.jbe',
+  'download.jje',
   'atchfile',
   'getfile',
   'filedownload',
 ];
+const PREVIEW_URL_PATTERNS = [
+  'synapviewer',
+  '/synap/',
+  'preview.do',
+  'opengen_view.php',
+  'fileview.do',
+  'docview.do',
+];
+
+export function isPreviewOrHtmlUrl(url: string): boolean {
+  if (!url) return false;
+  const lower = url.toLowerCase();
+  if (PREVIEW_URL_PATTERNS.some((pat) => lower.includes(pat))) {
+    return true;
+  }
+  try {
+    const pathname = new URL(lower).pathname;
+    return (
+      pathname.endsWith('.htm') ||
+      pathname.endsWith('.html') ||
+      pathname.endsWith('.shtml')
+    );
+  } catch {
+    return false;
+  }
+}
 const GENERIC_LINK_LABELS = new Set([
   '다운로드',
   '첨부파일',
@@ -315,6 +352,7 @@ export function extractLinksFromHtml(
     } catch {
       continue;
     }
+    if (isPreviewOrHtmlUrl(absUrl)) continue;
 
     const fmt = inferFileFormat(absUrl) ?? inferFileFormat(anchor.text);
     if (!fmt) continue;
@@ -585,6 +623,8 @@ export function extractAttachmentLinksFromDetailHtml(
       effectiveLabel = anchor.text;
     }
 
+    if (isPreviewOrHtmlUrl(absUrl)) continue;
+
     let safeUrl: string;
     try {
       safeUrl = assertPublicUrl(absUrl);
@@ -757,6 +797,21 @@ export function detectFormatFromHeaderBytes(
   ) {
     return 'hwpx';
   }
+  const headText = new TextDecoder('utf-8', { fatal: false })
+    .decode(prefixBytes.slice(0, 64))
+    .trimStart()
+    .toLowerCase();
+  if (
+    headText.startsWith('<!doctype') ||
+    headText.startsWith('<html') ||
+    headText.startsWith('<script') ||
+    headText.startsWith('<meta') ||
+    headText.startsWith('<!--') ||
+    headText.startsWith('<head') ||
+    headText.startsWith('<?xml')
+  ) {
+    return null;
+  }
   if (fallback === 'hwpx' || fallback === 'hwp' || fallback === 'pdf') {
     return fallback;
   }
@@ -884,7 +939,7 @@ async function probeRemoteAttachmentMeta(
         if (getResp.body) {
           const reader = getResp.body.getReader();
           const { value } = await reader.read();
-          if (value) prefixBytes = value.slice(0, 16);
+          if (value) prefixBytes = value.slice(0, 64);
           await reader.cancel();
         }
       }

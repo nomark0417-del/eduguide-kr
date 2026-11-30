@@ -34,6 +34,13 @@ def _compute_next_daily_kst_0300(now_kst: dt.datetime) -> str:
     return f"{target.strftime('%Y-%m-%d')} 03:00 KST"
 
 
+def _sanitize_utf8(value: str) -> str:
+    """Strip unpaired UTF-16 surrogates and NUL characters so JSON UTF-8 encoding never fails."""
+    if not value:
+        return ""
+    return re.sub(r"[\ud800-\udfff\x00]", "", value)
+
+
 def build_guideline_document_from_bytes(
     item: DiscoveredGuidelineFile,
     raw_bytes: bytes,
@@ -47,13 +54,17 @@ def build_guideline_document_from_bytes(
     if resolved_fmt not in {"hwpx", "hwp", "pdf"}:
         raise ValueError(f"지원하지 않는 문서 포맷입니다: {detected_fmt}")
 
-    file_name = Path((detected_name or item.file_name).strip()).name
+    safe_title = _sanitize_utf8(item.title or "")
+    file_name = _sanitize_utf8(Path((detected_name or item.file_name).strip()).name)
     if not any(file_name.lower().endswith(ext) for ext in SUPPORTED_EXTENSIONS):
         file_name = f"{file_name.rstrip('.')}.{resolved_fmt}"
+    if not safe_title:
+        safe_title = file_name
 
     try:
         extracted = extract_document_bytes(raw_bytes, resolved_fmt)
-        text_extracted = bool(extracted.text.strip())
+        clean_text = _sanitize_utf8(extracted.text)
+        text_extracted = bool(clean_text.strip())
         extract_err = ""
     except Exception as exc:
         extracted = ExtractedDocument(
@@ -62,14 +73,15 @@ def build_guideline_document_from_bytes(
             page_count=1,
             engine=f"{resolved_fmt}-metadata-fallback",
         )
+        clean_text = ""
         text_extracted = False
-        extract_err = str(exc).strip()[:80]
+        extract_err = _sanitize_utf8(str(exc)).strip()[:80]
 
     year, effective_date = extract_year_and_effective_date(
-        item.title or file_name,
-        extracted.text,
+        safe_title or file_name,
+        clean_text,
     )
-    category = classify_category(f"{item.title} {file_name}", extracted.text)
+    category = classify_category(f"{safe_title} {file_name}", clean_text)
     agency_meta = AGENCY_MAP.get(item.agency_id, {})
     agency_name = str(agency_meta.get("name") or item.agency_id)
     agency_short = str(agency_meta.get("shortName") or item.agency_id)
@@ -77,33 +89,33 @@ def build_guideline_document_from_bytes(
 
     doc_tables: List[DocumentTable] = [
         DocumentTable(
-            caption=tbl.caption,
-            headers=tbl.headers[:12],
-            rows=[row[:12] for row in tbl.rows[:20]],
+            caption=_sanitize_utf8(tbl.caption),
+            headers=[_sanitize_utf8(h) for h in tbl.headers[:12]],
+            rows=[[_sanitize_utf8(cell) for cell in row[:12]] for row in tbl.rows[:20]],
         )
         for tbl in extracted.tables[:4]
     ]
 
     if text_extracted:
         raw_sections = build_sections_from_text(
-            doc_id, item.title, extracted.text, doc_tables
+            doc_id, safe_title, clean_text, doc_tables
         )
         sections = [
             DocumentSection(
                 id=sec.id,
-                clauseNumber=sec.clause_number,
-                title=sec.title,
+                clauseNumber=_sanitize_utf8(sec.clause_number),
+                title=_sanitize_utf8(sec.title),
                 page=sec.page,
-                content=sec.content[:2500],
+                content=_sanitize_utf8(sec.content)[:2500],
                 table=sec.table,
             )
             for sec in raw_sections[:10]
         ]
-        summary_source = re.sub(r"\s+", " ", extracted.text).strip()
-        summary = summary_source[:280]
+        summary_source = re.sub(r"\s+", " ", clean_text).strip()
+        summary = _sanitize_utf8(summary_source)[:280]
     else:
         reason_note = f" (추출 제한: {extract_err})" if extract_err else ""
-        fallback_msg = (
+        fallback_msg = _sanitize_utf8(
             f"{agency_name} 공개 자료실({item.board_name})에서 수집한 {year}년 "
             f"{category} 원문 파일({file_name})입니다.{reason_note}"
         )
@@ -111,7 +123,7 @@ def build_guideline_document_from_bytes(
             DocumentSection(
                 id=f"{doc_id}-s1",
                 clauseNumber="공개 원문 안내",
-                title=item.title,
+                title=safe_title,
                 page=1,
                 content=fallback_msg,
                 table=doc_tables[0] if doc_tables else None,
@@ -122,7 +134,7 @@ def build_guideline_document_from_bytes(
     now_kst = dt.datetime.now(KST_TZ)
     return GuidelineDocument(
         id=doc_id,
-        title=item.title,
+        title=safe_title,
         agencyId=item.agency_id,
         category=category,
         year=year,
@@ -141,7 +153,7 @@ def build_guideline_document_from_bytes(
         collectedAt=now_kst.strftime("%Y-%m-%d %H:%M KST"),
         sourceChannel=item.source_channel,
         sourceUrl=item.file_url,
-        sourceBoardName=item.board_name,
+        sourceBoardName=_sanitize_utf8(item.board_name),
         summary=summary,
         tags=[agency_short, category, resolved_fmt.upper(), "Python본문수집"],
         sections=sections,

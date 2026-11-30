@@ -41,10 +41,10 @@ def _local_name(tag: str) -> str:
 
 
 def clean_extracted_text(text: str) -> str:
-    """Strip zero-width Unicode chars, normalize NBSP, and collapse extra blank lines."""
+    """Strip surrogates/NUL/zero-width Unicode chars, normalize NBSP, and collapse extra blank lines."""
     if not text:
         return ""
-    cleaned = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", text)
+    cleaned = re.sub(r"[\ud800-\udfff\x00\u200b\u200c\u200d\ufeff]", "", text)
     cleaned = cleaned.replace("\xa0", " ")
     cleaned = "\n".join(line.rstrip() for line in cleaned.splitlines())
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
@@ -146,6 +146,9 @@ def _decode_hwp_para_text(payload: bytes) -> str:
                 chars.append("-")
             elif code in (30, 31):
                 chars.append(" ")
+            idx += 2
+            continue
+        if 0xD800 <= code <= 0xDFFF:
             idx += 2
             continue
         chars.append(chr(code))

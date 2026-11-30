@@ -65,9 +65,19 @@ POST_DETAIL_PATTERNS = (
 ATTACHMENT_ENDPOINT_PATTERNS = (
     "filedown",
     "download.do",
+    "download.jbe",
+    "download.jje",
     "atchfile",
     "getfile",
     "filedownload",
+)
+PREVIEW_URL_PATTERNS = (
+    "synapviewer",
+    "/synap/",
+    "preview.do",
+    "opengen_view.php",
+    "fileview.do",
+    "docview.do",
 )
 GENERIC_LINK_LABELS = {"다운로드", "첨부파일", "파일받기", "내려받기", "download", "첨부"}
 CRAWLER_USER_AGENT = "Mozilla/5.0 (compatible; EduGuidePublicCrawler/1.0)"
@@ -106,13 +116,31 @@ def has_unsupported_extension(text_or_url: str) -> bool:
     )
 
 
+def is_preview_or_html_url(url: str) -> bool:
+    """Return True when URL targets an online HTML document viewer or HTML page instead of a raw file."""
+    if not url:
+        return False
+    lower = url.lower()
+    if any(pat in lower for pat in PREVIEW_URL_PATTERNS):
+        return True
+    path = urlparse(lower).path
+    return path.endswith((".htm", ".html", ".shtml"))
+
+
 def _repair_mojibake_filename(name: str) -> str:
-    """Recover UTF-8 filenames mis-decoded as ISO-8859-1 in Content-Disposition headers."""
+    """Recover UTF-8 or CP949/EUC-KR filenames mis-decoded as ISO-8859-1 in Content-Disposition headers."""
     if name and all(ord(ch) <= 0xFF for ch in name):
+        raw = name.encode("latin-1")
         try:
-            repaired = name.encode("latin-1").decode("utf-8")
+            repaired = raw.decode("utf-8")
             if repaired != name:
                 return repaired
+        except UnicodeDecodeError:
+            pass
+        try:
+            repaired_cp949 = raw.decode("cp949")
+            if repaired_cp949 != name and re.search(r"[\uac00-\ud7a3]", repaired_cp949):
+                return repaired_cp949
         except UnicodeDecodeError:
             pass
     return name
@@ -187,6 +215,12 @@ def detect_format_from_bytes(raw_bytes: bytes, fallback: str = "") -> Optional[s
         except zipfile.BadZipFile:
             pass
 
+    head_sample = raw_bytes.lstrip()[:64].lower()
+    if head_sample.startswith(
+        (b"<!doctype", b"<html", b"<script", b"<meta", b"<!--", b"<head", b"<?xml")
+    ):
+        return None
+
     normalized_fallback = fallback.lower().lstrip(".")
     if normalized_fallback in {"hwpx", "hwp", "pdf"}:
         return normalized_fallback
@@ -234,6 +268,8 @@ def extract_links_from_html(
             continue
 
         abs_url = urljoin(base_url, href)
+        if is_preview_or_html_url(abs_url):
+            continue
         text = " ".join(anchor.get_text(" ", strip=True).split())
         fmt = infer_file_format(abs_url) or infer_file_format(text)
         if not fmt:
@@ -551,6 +587,9 @@ def extract_attachment_links_from_detail_html(
             if not fmt and has_unsupported_extension(f"{text} {abs_url}"):
                 continue
             effective_label = text
+
+        if is_preview_or_html_url(abs_url):
+            continue
 
         try:
             safe_url = assert_public_url(abs_url)

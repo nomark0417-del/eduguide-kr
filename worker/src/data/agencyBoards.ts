@@ -58,7 +58,7 @@ export const AGENCY_BOARD_URLS: Record<string, string[]> = {
     'https://www.cne.go.kr/boardCnts/list.do?boardID=20474&m=010102&s=cne',
   ],
   jeonbuk: [
-    'https://www.jbe.go.kr/board/list.jbe?boardId=BBS_0000648&menuCd=DOM_000000107008001000',
+    'https://www.jbe.go.kr/open/board/list.jbe?boardId=BBS_0000113&menuCd=DOM_000001001001006000',
   ],
   jeonnam: [
     'https://www.jge.go.kr/open/na/ntt/selectNttList.do?mi=554&bbsId=298',

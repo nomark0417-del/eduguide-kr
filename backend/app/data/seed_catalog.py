@@ -148,7 +148,7 @@ AGENCIES: List[Dict[str, Any]] = [
         "region": "호남",
         "portalUrl": "https://www.jbe.go.kr",
         "boardUrls": [
-            "https://www.jbe.go.kr/board/list.jbe?boardId=BBS_0000648&menuCd=DOM_000000107008001000"
+            "https://www.jbe.go.kr/open/board/list.jbe?boardId=BBS_0000113&menuCd=DOM_000001001001006000"
         ],
     },
     {

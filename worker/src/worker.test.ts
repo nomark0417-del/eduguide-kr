@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  detectFormatFromHeaderBytes,
   extractAttachmentLinksFromDetailHtml,
   extractPostLinksFromHtml,
   parseContentDispositionFilename,
@@ -309,12 +310,46 @@ describe('Worker security and CMS parsing', () => {
     expect(gwePosts).toHaveLength(1);
     expect(gwePosts[0].url).toBe('https://www.gwe.go.kr/main/bbs/view.do?key=bTIzMDcyMTExOTg1NTA%3D&bbsSn=58280');
 
-    // Mojibake + doubled quotes Content-Disposition
+    // Mojibake + doubled quotes Content-Disposition (UTF-8 and EUC-KR/CP949)
     const utf8Bytes = new TextEncoder().encode('학생맞춤통합지원.pdf');
     const latin1Mojibake = Array.from(utf8Bytes, (b) => String.fromCharCode(b)).join('');
     expect(
       parseContentDispositionFilename(`attachment; filename=""${latin1Mojibake}""`)
     ).toBe('학생맞춤통합지원.pdf');
+
+    const cp949Bytes = [
+      0xba, 0xd9, 0xc0, 0xd3, 0x31, 0x5f, 0x32, 0x30, 0x32, 0x36, 0xb3, 0xe2,
+      0x2e, 0x68, 0x77, 0x70, 0x78,
+    ];
+    const cp949Mojibake = cp949Bytes.map((b) => String.fromCharCode(b)).join('');
+    expect(
+      parseContentDispositionFilename(`attachment; filename="${cp949Mojibake}"`)
+    ).toBe('붙임1_2026년.hwpx');
+
+    // Reject HTML payload even with pdf/hwp fallback & skip HTML preview URLs
+    const htmlHeaderBytes = new TextEncoder().encode('<!DOCTYPE html><html><body>viewer</body></html>');
+    expect(detectFormatFromHeaderBytes(htmlHeaderBytes, 'pdf')).toBeNull();
+
+    const viewerDetail = `
+      <a href="/board/download.jje?boardId=BBS_1&amp;fileSid=10">2026_안내.hwp</a>
+      <a href="/board/SynapViewer.jje?boardId=BBS_1&amp;fileSid=10">바로보기</a>
+      <a href="/cmm/preview.do?fileId=1">미리보기</a>
+      <a href="/opengen/xboard/opengen_view.php?id=1">바로보기</a>
+      <a href="/upload/doc.htm">문서</a>
+      <a href="/open/board/download.jbe?boardId=BBS_2&amp;fileSid=20">2026_기록물관리.pdf</a>
+    `;
+    const filteredFiles = extractAttachmentLinksFromDetailHtml(
+      viewerDetail,
+      'https://www.jje.go.kr/board/view.jje?boardId=BBS_1',
+      'jeju',
+      '제주교육청 공개 자료실',
+      '테스트',
+      10
+    );
+    expect(filteredFiles.map((f) => f.fileUrl)).toEqual([
+      'https://www.jje.go.kr/board/download.jje?boardId=BBS_1&fileSid=10',
+      'https://www.jje.go.kr/open/board/download.jbe?boardId=BBS_2&fileSid=20',
+    ]);
   });
 
   it('signs and verifies download HMAC tokens and resists tampering or expiration', async () => {
