@@ -74,6 +74,7 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
   onDownloadSigned,
 }) => {
   const [searchText, setSearchText] = useState('');
+  const [agencyFilter, setAgencyFilter] = useState<string>('all');
   const [formatFilter, setFormatFilter] = useState<FileFormat | 'all'>('all');
   const [sourceFilter, setSourceFilter] = useState<SourceChannel | 'all'>('all');
   const [onlyBookmarked, setOnlyBookmarked] = useState(false);
@@ -155,9 +156,31 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
     [allDocs]
   );
 
+  const fullTextExtractedCount = useMemo(
+    () =>
+      allDocs.filter(
+        (d) =>
+          d.textExtracted &&
+          d.extractionEngine !== 'cf-workers-metadata-crawler'
+      ).length,
+    [allDocs]
+  );
+
+  const agencyCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const agency of AGENCIES) {
+      counts.set(agency.id, 0);
+    }
+    for (const doc of allDocs) {
+      counts.set(doc.agencyId, (counts.get(doc.agencyId) ?? 0) + 1);
+    }
+    return counts;
+  }, [allDocs]);
+
   const filteredDocs = useMemo(() => {
     const q = searchText.trim().toLowerCase();
     return allDocs.filter((doc) => {
+      if (agencyFilter !== 'all' && doc.agencyId !== agencyFilter) return false;
       if (formatFilter !== 'all' && doc.fileFormat !== formatFilter) return false;
       if (sourceFilter !== 'all' && doc.sourceChannel !== sourceFilter) return false;
       if (onlyBookmarked && !bookmarkedIds.includes(doc.id)) return false;
@@ -168,7 +191,15 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
       }
       return true;
     });
-  }, [allDocs, searchText, formatFilter, sourceFilter, onlyBookmarked, bookmarkedIds]);
+  }, [
+    allDocs,
+    searchText,
+    agencyFilter,
+    formatFilter,
+    sourceFilter,
+    onlyBookmarked,
+    bookmarkedIds,
+  ]);
 
   const allVisibleSelected =
     filteredDocs.length > 0 &&
@@ -223,7 +254,7 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
           <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
-            <span>일일 정기 수집 (Cloudflare Cron)</span>
+            <span>일일 정기 수집 (3배치 + Python)</span>
             <Clock className="h-4 w-4 text-blue-600" />
           </div>
           <div className="mt-2 text-base font-bold text-slate-900">
@@ -249,14 +280,14 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
 
         <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
           <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
-            <span>문서 포맷 · PDF 변환율</span>
+            <span>본문 추출 · PDF 현황</span>
             <CheckCircle2 className="h-4 w-4 text-emerald-600" />
           </div>
           <div className="mt-2 text-base font-bold text-slate-900">
-            {pdfConvertedCount}/{allDocs.length}건 PDF 변환 완료
+            {fullTextExtractedCount}/{allDocs.length}건 본문 추출
           </div>
           <div className="mt-1 text-[11px] text-slate-500">
-            HWPX {formatCounts.hwpx} · HWP {formatCounts.hwp} · PDF {formatCounts.pdf}
+            HWPX {formatCounts.hwpx} · HWP {formatCounts.hwp} · PDF {formatCounts.pdf} (PDF 뷰어 {pdfConvertedCount}건)
           </div>
         </div>
 
@@ -456,6 +487,59 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
             </button>
           </div>
         </div>
+
+        {/* 18개 기관별 수집 현황 칩 필터 */}
+        <div className="border-t border-slate-100 pt-3">
+          <div className="mb-2 flex items-center justify-between text-[11px]">
+            <span className="font-semibold text-slate-600">
+              전국 18개 기관별 수집 현황
+            </span>
+            {agencyFilter !== 'all' && (
+              <button
+                type="button"
+                onClick={() => setAgencyFilter('all')}
+                className="font-semibold text-blue-700 hover:underline"
+              >
+                전체 기관 보기
+              </button>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              onClick={() => setAgencyFilter('all')}
+              className={`rounded-lg border px-2 py-1 text-[11px] font-semibold transition-colors ${
+                agencyFilter === 'all'
+                  ? 'border-[#1B365D] bg-[#1B365D] text-white'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 hover:bg-slate-100'
+              }`}
+            >
+              전체 ({allDocs.length})
+            </button>
+            {AGENCIES.map((agency) => {
+              const count = agencyCounts.get(agency.id) ?? 0;
+              const isSelectedAgency = agencyFilter === agency.id;
+              return (
+                <button
+                  key={agency.id}
+                  type="button"
+                  onClick={() =>
+                    setAgencyFilter(isSelectedAgency ? 'all' : agency.id)
+                  }
+                  className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                    isSelectedAgency
+                      ? 'border-[#1B365D] bg-[#1B365D] text-white font-semibold'
+                      : count > 0
+                        ? 'border-slate-200 bg-white text-slate-700 hover:border-blue-300 hover:bg-blue-50/60'
+                        : 'border-slate-200 bg-slate-50 text-slate-400'
+                  }`}
+                >
+                  {agency.shortName} ({count})
+                </button>
+              );
+            })}
+          </div>
+        </div>
       </div>
 
       {/* Desktop Table View */}
@@ -474,7 +558,7 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
               </th>
               <th className="px-3 py-3 font-bold">기관 · 연도</th>
               <th className="px-3 py-3 font-bold">파일명 및 저장 경로</th>
-              <th className="px-3 py-3 font-bold">포맷 · 변환</th>
+              <th className="px-3 py-3 font-bold">포맷 · 추출</th>
               <th className="px-3 py-3 font-bold">수집 출처</th>
               <th className="px-4 py-3 font-bold text-right">열람 · 다운로드</th>
             </tr>
@@ -485,6 +569,10 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
               const isSelected = selectedIds.includes(doc.id);
               const isBookmarked = bookmarkedIds.includes(doc.id);
               const sourceInfo = SOURCE_CHANNEL_LABELS[doc.sourceChannel];
+              const isFullText =
+                doc.textExtracted &&
+                doc.extractionEngine !== 'cf-workers-metadata-crawler';
+              const isR2Cached = doc.gcsPath.startsWith('r2://');
               return (
                 <tr
                   key={doc.id}
@@ -537,9 +625,16 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
                     <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500">
                       {doc.gcsPath}
                     </div>
-                    <div className="mt-1 text-[11px] text-slate-500">
-                      수집: {doc.collectedAt} · SHA-256:{' '}
-                      <code className="font-mono">{doc.sha256Short}</code>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+                      <span>
+                        수집: {doc.collectedAt} · SHA-256:{' '}
+                        <code className="font-mono">{doc.sha256Short}</code>
+                      </span>
+                      {isR2Cached && (
+                        <span className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700">
+                          R2 캐시
+                        </span>
+                      )}
                     </div>
                   </td>
                   <td className="px-3 py-3 align-top whitespace-nowrap">
@@ -549,8 +644,21 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
                     <div className="mt-1 text-[11px] text-slate-600">
                       {(doc.fileSizeKB / 1024).toFixed(1)} MB · {doc.pageCount}p
                     </div>
-                    <div className="mt-0.5 text-[11px] text-emerald-700 font-medium">
-                      {doc.pdfConverted ? '✓ PDF 변환본 보유' : '미변환'}
+                    <div className="mt-1 flex flex-wrap items-center gap-1">
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                          isFullText
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : 'bg-amber-50 text-amber-800'
+                        }`}
+                      >
+                        {isFullText ? '본문 추출' : '메타 색인'}
+                      </span>
+                      {doc.pdfConverted && (
+                        <span className="text-[10px] font-medium text-emerald-700">
+                          · PDF 뷰어
+                        </span>
+                      )}
                     </div>
                   </td>
                   <td className="px-3 py-3 align-top">
@@ -599,7 +707,7 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
                         className="inline-flex items-center gap-1 rounded-lg bg-[#1B365D] px-2.5 py-1.5 font-semibold text-white hover:bg-[#24477a]"
                       >
                         <Download className="h-3.5 w-3.5" />
-                        <span>GCS</span>
+                        <span>원본 저장</span>
                       </button>
                       <a
                         href={doc.sourceUrl}
@@ -624,6 +732,10 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
         {filteredDocs.map((doc) => {
           const agency = getAgencyById(doc.agencyId);
           const isSelected = selectedIds.includes(doc.id);
+          const isFullText =
+            doc.textExtracted &&
+            doc.extractionEngine !== 'cf-workers-metadata-crawler';
+          const isR2Cached = doc.gcsPath.startsWith('r2://');
           return (
             <div
               key={doc.id}
@@ -647,6 +759,20 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
                     <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-bold uppercase text-indigo-700">
                       .{doc.fileFormat}
                     </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                        isFullText
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : 'bg-amber-50 text-amber-800'
+                      }`}
+                    >
+                      {isFullText ? '본문 추출' : '메타 색인'}
+                    </span>
+                    {isR2Cached && (
+                      <span className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700">
+                        R2 캐시
+                      </span>
+                    )}
                   </div>
                   <div className="mt-1 text-sm font-bold text-slate-900 break-all">
                     {doc.fileName}
@@ -669,7 +795,7 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
                       className="inline-flex items-center gap-1 rounded-lg bg-[#1B365D] px-2.5 py-1.5 text-xs font-semibold text-white"
                     >
                       <Download className="h-3.5 w-3.5" />
-                      GCS 다운로드
+                      원본 다운로드
                     </button>
                   </div>
                 </div>

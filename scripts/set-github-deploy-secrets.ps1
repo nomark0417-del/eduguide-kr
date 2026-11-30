@@ -2,10 +2,13 @@
 param(
     [string]$Repo = 'nomark0417-del/eduguide-kr',
     [string]$AccountId = '00423d3d0067ff80d32dcb897808adf4',
+    [switch]$OnlyCrawlToken,
     [switch]$SkipWorkflowRun
 )
 
 $ErrorActionPreference = 'Stop'
+$RootDir = Split-Path -Parent $PSScriptRoot
+$DevVarsPath = Join-Path $RootDir '.dev.vars'
 
 function Convert-SecureStringToPlainText {
     param([Parameter(Mandatory = $true)][System.Security.SecureString]$SecureValue)
@@ -18,7 +21,48 @@ function Convert-SecureStringToPlainText {
     }
 }
 
-Write-Host '=== GitHub Actions -> Cloudflare Workers 자동 배포 시크릿 등록 ===' -ForegroundColor Cyan
+function Set-GitHubCrawlAdminTokenSecret {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetRepo,
+        [Parameter(Mandatory = $true)][string]$EnvFilePath
+    )
+
+    $crawlToken = ''
+    if (Test-Path $EnvFilePath) {
+        foreach ($line in Get-Content $EnvFilePath -Encoding UTF8) {
+            if ($line -match '^\s*CRAWL_ADMIN_TOKEN\s*=\s*(.*)$') {
+                $crawlToken = ($matches[1] -replace '[\r\n]+', '').Trim()
+                break
+            }
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($crawlToken)) {
+        $secCrawl = Read-Host -Prompt 'CRAWL_ADMIN_TOKEN (입력값은 화면에 표시되지 않습니다)' -AsSecureString
+        $crawlToken = ((Convert-SecureStringToPlainText -SecureValue $secCrawl) -replace '[\r\n]+', '').Trim()
+    }
+    else {
+        Write-Host '  -> 로컬 .dev.vars에서 CRAWL_ADMIN_TOKEN을 감지해 안전하게 파이프 등록합니다.' -ForegroundColor Gray
+    }
+
+    if ([string]::IsNullOrWhiteSpace($crawlToken)) {
+        $crawlToken = $null
+        throw 'CRAWL_ADMIN_TOKEN이 비어 있습니다.'
+    }
+
+    try {
+        $crawlToken | & gh secret set CRAWL_ADMIN_TOKEN --repo $TargetRepo
+        if ($LASTEXITCODE -ne 0) {
+            throw 'CRAWL_ADMIN_TOKEN 시크릿 등록에 실패했습니다.'
+        }
+        Write-Host '  -> CRAWL_ADMIN_TOKEN 등록 완료 (일일 자동 수집 워크플로 사용 가능)' -ForegroundColor Green
+    }
+    finally {
+        $crawlToken = $null
+    }
+}
+
+Write-Host '=== GitHub Actions -> Cloudflare Workers 자동 배포·수집 시크릿 등록 ===' -ForegroundColor Cyan
 Write-Host "대상 저장소 : $Repo"
 Write-Host "Cloudflare 계정 ID : $AccountId"
 Write-Host ''
@@ -29,8 +73,17 @@ if ($LASTEXITCODE -ne 0) {
     throw 'GitHub CLI(gh) 로그인이 필요합니다. 먼저 "gh auth login"을 실행해 주세요.'
 }
 
+if ($OnlyCrawlToken) {
+    Write-Host '[1/1] CRAWL_ADMIN_TOKEN 시크릿 등록 중...' -ForegroundColor Yellow
+    Set-GitHubCrawlAdminTokenSecret -TargetRepo $Repo -EnvFilePath $DevVarsPath
+    Write-Host ''
+    Write-Host '현재 GitHub 저장소에 등록된 시크릿 목록:' -ForegroundColor Cyan
+    & gh secret list --repo $Repo
+    return
+}
+
 # Account ID 시크릿 등록
-Write-Host '[1/3] CLOUDFLARE_ACCOUNT_ID 시크릿 등록 중...' -ForegroundColor Yellow
+Write-Host '[1/4] CLOUDFLARE_ACCOUNT_ID 시크릿 등록 중...' -ForegroundColor Yellow
 & gh secret set CLOUDFLARE_ACCOUNT_ID --repo $Repo --body $AccountId
 if ($LASTEXITCODE -ne 0) {
     throw 'CLOUDFLARE_ACCOUNT_ID 등록에 실패했습니다.'
@@ -39,7 +92,7 @@ Write-Host '  -> CLOUDFLARE_ACCOUNT_ID 등록 완료' -ForegroundColor Green
 Write-Host ''
 
 # Cloudflare API Token 발급 안내
-Write-Host '[2/3] CLOUDFLARE_API_TOKEN 발급 및 마스킹 입력' -ForegroundColor Yellow
+Write-Host '[2/4] CLOUDFLARE_API_TOKEN 발급 및 마스킹 입력' -ForegroundColor Yellow
 Write-Host 'Cloudflare 대시보드 -> My Profile -> API Tokens -> Create Custom Token에서 아래 최소 권한으로 토큰을 생성하세요:'
 Write-Host '  1. Account · Workers Scripts · Edit' -ForegroundColor Gray
 Write-Host '  2. Account · D1 · Edit' -ForegroundColor Gray
@@ -96,9 +149,14 @@ if ($tokenExitCode -ne 0) {
 Write-Host '  -> CLOUDFLARE_API_TOKEN 검증 및 등록 완료' -ForegroundColor Green
 Write-Host ''
 
+# 일일 수집용 CRAWL_ADMIN_TOKEN 시크릿 등록
+Write-Host '[3/4] CRAWL_ADMIN_TOKEN 시크릿 등록 (일일 Python 자동 수집용)' -ForegroundColor Yellow
+Set-GitHubCrawlAdminTokenSecret -TargetRepo $Repo -EnvFilePath $DevVarsPath
+Write-Host ''
+
 # 배포 워크플로 즉시 실행 여부 확인
 if (-not $SkipWorkflowRun) {
-    $trigger = Read-Host -Prompt '[3/3] 지금 바로 GitHub Actions 배포 워크플로(deploy.yml)를 실행할까요? [Y/n]'
+    $trigger = Read-Host -Prompt '[4/4] 지금 바로 GitHub Actions 배포 워크플로(deploy.yml)를 실행할까요? [Y/n]'
     if ([string]::IsNullOrWhiteSpace($trigger) -or $trigger -match '^(y|yes)$') {
         Write-Host 'GitHub Actions 배포 워크플로 실행 요청 중...' -ForegroundColor Yellow
         & gh workflow run deploy.yml --repo $Repo

@@ -1,7 +1,11 @@
 import io
 import zipfile
 
-from app.cli.bulk_sync_d1 import build_guideline_document_from_bytes
+from app.cli.bulk_sync_d1 import (
+    _sanitize_utf8,
+    build_guideline_document_from_bytes,
+    parse_args,
+)
 from app.crawlers.portal_crawler import (
     DiscoveredGuidelineFile,
     build_paginated_board_url,
@@ -122,3 +126,24 @@ def test_build_guideline_document_from_bytes_extracts_hwpx_and_reuses_existing_i
     assert dumped["agencyId"] == "seoul"
     assert dumped["extractionEngine"] == "hwpx-xml-linux"
     assert dumped["sections"][0]["clauseNumber"] == "제1조"
+
+
+def test_sanitize_utf8_strips_unpaired_surrogates_and_nul():
+    dirty = "교육부\x00 지침\ud800 요약\udfff 완료"
+    cleaned = _sanitize_utf8(dirty)
+    assert cleaned == "교육부 지침 요약 완료"
+    cleaned.encode("utf-8")
+
+
+def test_bulk_sync_parse_args_supports_metadata_upgrade_and_r2_flags():
+    defaults = parse_args([])
+    assert defaults.upgrade_metadata_only is True
+    assert defaults.upload_r2 == "auto"
+    assert defaults.backfill_r2 is False
+
+    custom = parse_args(
+        ["--no-upgrade-metadata-only", "--upload-r2", "always", "--backfill-r2"]
+    )
+    assert custom.upgrade_metadata_only is False
+    assert custom.upload_r2 == "always"
+    assert custom.backfill_r2 is True

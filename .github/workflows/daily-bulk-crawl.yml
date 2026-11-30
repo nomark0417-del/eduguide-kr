@@ -1,0 +1,78 @@
+name: Daily Python Full-Text Crawl & D1 Sync
+
+on:
+  schedule:
+    # 매일 UTC 19:00 = 한국시간(KST) 04:00 자동 실행 (Workers 3배치 Cron 03:00~03:20 직후 본문 추출 보강)
+    - cron: '0 19 * * *'
+  workflow_dispatch:
+    inputs:
+      agencies:
+        description: '수집 대상 기관 ID (all 또는 쉼표 구분 예: seoul,busan)'
+        required: false
+        default: 'all'
+      max_pages:
+        description: '게시판당 탐색 최대 페이지 수'
+        required: false
+        default: '2'
+      max_docs_per_agency:
+        description: '기관당 최대 수집 첨부 수'
+        required: false
+        default: '6'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-bulk-crawl
+  cancel-in-progress: false
+
+jobs:
+  crawl:
+    name: Crawl Public Portals & Sync D1 Full-Text
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate CRAWL_ADMIN_TOKEN secret
+        shell: bash
+        env:
+          CRAWL_TOKEN: ${{ secrets.CRAWL_ADMIN_TOKEN }}
+        run: |
+          if [ -z "$CRAWL_TOKEN" ]; then
+            echo "::error::Missing CRAWL_ADMIN_TOKEN in GitHub Actions secrets. Run .\scripts\set-github-deploy-secrets.ps1 -OnlyCrawlToken locally."
+            exit 1
+          fi
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'backend/requirements.txt'
+
+      - name: Install backend crawler & parser dependencies
+        run: python -m pip install --upgrade pip && pip install -r backend/requirements.txt
+
+      - name: Run Python full-text crawler & sync remote D1
+        shell: bash
+        env:
+          PYTHONPATH: backend
+          PYTHONUTF8: '1'
+          CRAWL_ADMIN_TOKEN: ${{ secrets.CRAWL_ADMIN_TOKEN }}
+        run: |
+          AGENCIES="${{ github.event.inputs.agencies || 'all' }}"
+          MAX_PAGES="${{ github.event.inputs.max_pages || '2' }}"
+          MAX_DOCS="${{ github.event.inputs.max_docs_per_agency || '6' }}"
+          python -m app.cli.bulk_sync_d1 \
+            --worker-url https://eduguide-kr.nomark0417.workers.dev \
+            --agencies "$AGENCIES" \
+            --max-pages "$MAX_PAGES" \
+            --max-docs-per-agency "$MAX_DOCS" \
+            --batch-size 10
+
+      - name: Verify live batch summary
+        run: |
+          curl -fsS https://eduguide-kr.nomark0417.workers.dev/api/batch/summary
+          echo ""

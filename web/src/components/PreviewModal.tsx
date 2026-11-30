@@ -317,7 +317,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                 }`}
               >
                 <Server className="h-3.5 w-3.5" />
-                <span>3. 수집·GCS 메타데이터</span>
+                <span>3. 수집·저장소 메타데이터</span>
               </button>
               <button
                 type="button"
@@ -661,7 +661,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                       {[
                         ['원본 파일명', doc.fileName],
                         ['파일 포맷 / 크기', `${doc.fileFormat.toUpperCase()} · ${doc.fileSizeKB.toLocaleString()} KB (${doc.pageCount}쪽)`],
-                        ['GCS 저장 경로', doc.gcsPath],
+                        ['저장 경로 (D1 / R2)', doc.gcsPath],
                         ['SHA-256 해시 (앞 8자리)', doc.sha256Short],
                         ['텍스트 추출 / PDF 변환', `${doc.textExtracted ? '본문 추출 완료' : '미추출'} · ${doc.pdfConverted ? 'PDF 변환본 생성 완료' : '미변환'}`],
                         ['변환 파이프라인 엔진', doc.extractionEngine],
@@ -848,7 +848,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                 className="inline-flex items-center gap-1.5 rounded-xl bg-[#1B365D] px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#24477a] transition-colors"
               >
                 <Download className="h-4 w-4" />
-                <span>GCS 서명 URL 다운로드</span>
+                <span>원본 보안 다운로드</span>
               </button>
 
               <a

@@ -6,7 +6,7 @@ import type {
 
 export const CRAWL_BATCH_SUMMARY: CrawlBatchSummary = {
   batchId: 'batch-2026-11-23-daily',
-  scheduledCron: '매일 03:00 (KST) · 6개 기관 순환 (3일 전체 갱신)',
+  scheduledCron: '매일 03:00~03:20 (KST) · 전국 18개 기관 3배치 자동 수집',
   lastRunAt: '2026-11-23 03:14 KST',
   nextRunAt: '2026-11-26 03:00 KST',
   agenciesCovered: 18,

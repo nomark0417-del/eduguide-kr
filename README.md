@@ -88,15 +88,22 @@ npm --prefix web run build
 
 - **GitHub 저장소:** `https://github.com/nomark0417-del/eduguide-kr` (비공개 저장소)
 - **프로덕션 URL:** `https://eduguide-kr.nomark0417.workers.dev`
-- **자동 정기 수집:** [wrangler.jsonc](file:///c:/Users/nomar/OneDrive/Desktop/practice/mannual/wrangler.jsonc)의 Cloudflare Cron Trigger(`0 18 * * *`, 매일 KST 03:00)로 하루 6개 기관씩 순환 수집해 3일마다 전국 18개 기관을 자동 갱신하며, 웹앱 `일괄수집 파일함` 탭의 **지금 수집 실행** 패널에서 `CRAWL_ADMIN_TOKEN` 인증 후 즉시 수동 수집도 가능합니다.
-- **대량 본문 수집·D1 일괄 동기화 (Python):** 국내 PC에서 게시판 다중 페이지와 HWP/HWPX/PDF 본문 텍스트·표까지 추출해 원격 D1에 적재하려면 `.\scripts\run-python-bulk-crawl.ps1`을 실행하세요(`-Agencies`, `-MaxPages`, `-MaxDocsPerAgency` 옵션 지원).
-- **워크플로:** `.github/workflows/deploy.yml`
+- **매일 3단계 자동 수집 · 적재 파이프라인:**
+  1. **Cloudflare Workers 일일 3배치 Cron (`03:00` / `03:10` / `03:20` KST):** [wrangler.jsonc](file:///c:/Users/nomar/OneDrive/Desktop/practice/mannual/wrangler.jsonc)의 `["0 18 * * *", "10 18 * * *", "20 18 * * *"]` 트리거가 6개 기관씩 3회 분할 실행되어 **매일 전국 18개 전체 기관**의 신규 공고·메타데이터와 `open.go.kr`를 자동 색인합니다.
+  2. **GitHub Actions 일일 Python 본문 동기화 (`04:00` KST):** `.github/workflows/daily-bulk-crawl.yml`이 매일 KST 04:00(`0 19 * * *`) 또는 수동(`workflow_dispatch`) 실행 시 HWP/HWPX/PDF 원문 텍스트와 표까지 추출해 원격 D1에 적재하고, 기존 메타데이터 전용 문서도 자동 보강합니다(`CRAWL_ADMIN_TOKEN` 시크릿 필요).
+  3. **국내 IP 전용 Windows 작업 스케줄러 (선택):** 전남(`jge.go.kr`)·충북(`cbe.go.kr`) 등 국내 IP에서만 안정 응답하는 교육청 및 향후 R2 바이너리 백필까지 자동화하려면 아래 스크립트로 PC 스케줄을 등록할 수 있습니다.
+     ```powershell
+     .\scripts\register-daily-crawl-task.ps1 -Time 08:30
+     ```
+- **수동 Python 대량 본문 수집:** `.\scripts\run-python-bulk-crawl.ps1` (`-Agencies`, `-MaxPages`, `-MaxDocsPerAgency`, `-MaxFileMb`, `-BackfillR2` 지원).
+- **Cloudflare R2 원본 바이너리 캐시 (선택 활성화):** Cloudflare 대시보드에서 R2를 활성화(월 10GB · 송신 트래픽 무료)한 뒤 `.\scripts\setup-r2-storage.ps1`을 실행하면 `eduguide-files` 버킷 생성, `wrangler.jsonc` 바인딩 활성화, Worker 배포 및 기존 문서 원본 바이너리 R2 백필이 자동 진행됩니다.
+- **배포 워크플로:** `.github/workflows/deploy.yml`
   - `main` 브랜치 `push` / `pull_request` / 수동(`workflow_dispatch`) 실행 시 `verify` 잡이 Worker/Web 타입체크·테스트·프로덕션 빌드 및 Wrangler 드라이런 번들 검증을 수행합니다.
   - `main` 브랜치 `push` 및 수동 실행 시 `deploy` 잡이 `CLOUDFLARE_API_TOKEN`·`CLOUDFLARE_ACCOUNT_ID` 시크릿으로 원격 D1 마이그레이션(`eduguide-db --remote`), Worker 배포, `/health` 라이브 점검까지 자동 실행합니다.
 
-### GitHub Actions 배포 시크릿 등록 (최초 1회)
+### GitHub Actions 배포 · 일일 수집 시크릿 등록 (최초 1회)
 
-아래 스크립트를 실행해 Cloudflare API Token(최소 권한: `Account · Workers Scripts · Edit`, `Account · D1 · Edit`, `Account · Account Settings · Read`)을 터미널 마스킹 입력으로 등록하면 즉시 자동 배포가 활성화됩니다.
+아래 스크립트를 실행해 Cloudflare API Token(최소 권한: `Account · Workers Scripts · Edit`, `Account · D1 · Edit`, `Account · Account Settings · Read`)과 일일 수집용 `CRAWL_ADMIN_TOKEN`을 터미널 마스킹 입력으로 등록하면 자동 배포 및 일일 크롤링이 모두 활성화됩니다(`CRAWL_ADMIN_TOKEN`만 단독 등록하려면 `-OnlyCrawlToken` 사용).
 
 ```powershell
 .\scripts\set-github-deploy-secrets.ps1

@@ -3,9 +3,11 @@ param(
     [string]$Agencies = 'all',
     [int]$MaxPages = 3,
     [int]$MaxDocsPerAgency = 12,
+    [int]$MaxFileMb = 25,
     [int]$BatchSize = 10,
     [string]$WorkerUrl = 'https://eduguide-kr.nomark0417.workers.dev',
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$BackfillR2
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,10 +65,14 @@ try {
         '--agencies', $Agencies,
         '--max-pages', $MaxPages,
         '--max-docs-per-agency', $MaxDocsPerAgency,
+        '--max-file-mb', $MaxFileMb,
         '--batch-size', $BatchSize
     )
     if ($DryRun) {
         $cliArgs += '--dry-run'
+    }
+    if ($BackfillR2) {
+        $cliArgs += '--backfill-r2'
     }
 
     & $PythonExe @cliArgs

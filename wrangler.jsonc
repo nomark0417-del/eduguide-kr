@@ -30,8 +30,10 @@
       "migrations_dir": "migrations"
     }
   ],
+  // Cloudflare 대시보드에서 R2 활성화 후 scripts/setup-r2-storage.ps1 로 활성화
+  // "r2_buckets": [{ "binding": "FILES_BUCKET", "bucket_name": "eduguide-files" }],
   "triggers": {
-    "crons": ["0 18 * * *"]
+    "crons": ["0 18 * * *", "10 18 * * *", "20 18 * * *"]
   },
   "vars": {
     "WEBAPP_PUBLIC_URL": "https://eduguide-kr.nomark0417.workers.dev",

@@ -1139,7 +1139,7 @@ export async function runCrawlPipeline(
     const finished = new Date();
     await saveBatchSummary(db, {
       batchId,
-      scheduledCron: '매일 03:00 (KST) · 6개 기관 순환 (3일 전체 갱신)',
+      scheduledCron: '매일 03:00~03:20 (KST) · 전국 18개 기관 3배치 자동 수집',
       lastRunAt: `${formatKstTimestamp(finished).slice(0, 16)} KST`,
       nextRunAt: computeNextDailyKst0300(finished),
       agenciesCovered: targetAgencies.length,
@@ -1495,7 +1495,7 @@ export async function runCrawlPipeline(
 
   await saveBatchSummary(db, {
     batchId,
-    scheduledCron: '매일 03:00 (KST) · 6개 기관 순환 (3일 전체 갱신)',
+    scheduledCron: '매일 03:00~03:20 (KST) · 전국 18개 기관 3배치 자동 수집',
     lastRunAt: `${formatKstTimestamp(finished).slice(0, 16)} KST`,
     nextRunAt: computeNextDailyKst0300(finished),
     agenciesCovered: Math.max(coveredAgencies, targetAgencies.length),

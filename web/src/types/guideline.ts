@@ -192,6 +192,7 @@ export interface BackendHealthResponse {
   runtime?: string;
   modes: {
     gcs: 'live' | 'local_fallback';
+    r2?: 'live' | 'unconfigured';
     firestore: 'live' | 'local_json';
     d1?: 'live' | 'local';
     geminiFileSearch: 'live' | 'local_fallback';

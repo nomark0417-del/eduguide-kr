@@ -34,12 +34,79 @@ import {
   simulateTelegramReply,
 } from './services';
 
+export type WorkerEnv = Env & {
+  FILES_BUCKET?: R2Bucket;
+};
+
+const UPSTREAM_PROXY_TIMEOUT_MS = 7000;
+const MAX_R2_UPLOAD_BYTES = 25 * 1024 * 1024;
+const SCHEDULED_BATCH_SIZE = 6;
+const SCHEDULED_CRON_SLICES: Record<string, number> = {
+  '0 18 * * *': 0,
+  '10 18 * * *': 1,
+  '20 18 * * *': 2,
+};
+
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, HEAD, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, POST, PUT, HEAD, OPTIONS',
   'Access-Control-Allow-Headers':
     'Content-Type, X-Crawl-Token, X-Telegram-Bot-Api-Secret-Token',
 };
+
+function contentTypeForFormat(format: FileFormat): string {
+  if (format === 'pdf') return 'application/pdf';
+  if (format === 'hwpx') return 'application/vnd.hancom.hwpx';
+  return 'application/x-hwp';
+}
+
+function resolveR2Key(storageUri: string | null | undefined): string | null {
+  if (!storageUri || !storageUri.startsWith('r2://')) return null;
+  const key = storageUri.replace(/^r2:\/\/[^/]+\//, '');
+  return key.length > 0 ? key : null;
+}
+
+async function fetchWithUpstreamTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = UPSTREAM_PROXY_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...init,
+      signal: controller.signal,
+    });
+  } finally {
+    // Release timer as soon as headers resolve so large binary streams can finish cleanly.
+    clearTimeout(timer);
+  }
+}
+
+export function resolveScheduledSlice(
+  cron: string | undefined,
+  nowMs = Date.now()
+): { sliceIdx: number; agencyIds: string[]; includeOpenGoKr: boolean } {
+  const totalSlices = Math.max(
+    1,
+    Math.ceil(AGENCIES_WITH_BOARDS.length / SCHEDULED_BATCH_SIZE)
+  );
+  const mappedSlice = cron ? SCHEDULED_CRON_SLICES[cron.trim()] : undefined;
+  const sliceIdx =
+    typeof mappedSlice === 'number' && mappedSlice < totalSlices
+      ? mappedSlice
+      : Math.floor(nowMs / 86400_000) % totalSlices;
+  const agencyIds = AGENCIES_WITH_BOARDS.slice(
+    sliceIdx * SCHEDULED_BATCH_SIZE,
+    (sliceIdx + 1) * SCHEDULED_BATCH_SIZE
+  ).map((a) => a.id);
+  return {
+    sliceIdx,
+    agencyIds,
+    includeOpenGoKr: sliceIdx === 0,
+  };
+}
 
 function jsonResponse(
   data: unknown,
@@ -70,7 +137,7 @@ function hasText(val: string | undefined): boolean {
 
 async function handleApiRequest(
   request: Request,
-  env: Env,
+  env: WorkerEnv,
   url: URL
 ): Promise<Response> {
   const path = url.pathname;
@@ -81,11 +148,13 @@ async function handleApiRequest(
   }
 
   if (path === '/health' && method === 'GET') {
+    const r2Live = Boolean(env.FILES_BUCKET);
     return jsonResponse({
       status: 'ok',
       runtime: 'cloudflare-workers',
       modes: {
-        gcs: 'local_fallback',
+        gcs: r2Live ? 'live' : 'local_fallback',
+        r2: r2Live ? 'live' : 'unconfigured',
         firestore: 'live',
         d1: 'live',
         geminiFileSearch: hasText(env.GEMINI_API_KEY) ? 'live' : 'local_fallback',
@@ -161,6 +230,27 @@ async function handleApiRequest(
       }
     }
 
+    const r2OriginalKey = resolveR2Key(doc.gcsPath);
+    if (env.FILES_BUCKET && r2OriginalKey) {
+      try {
+        const obj = await env.FILES_BUCKET.get(r2OriginalKey);
+        if (obj) {
+          return new Response(obj.body, {
+            status: 200,
+            headers: {
+              'Content-Type': contentTypeForFormat(doc.fileFormat),
+              'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(doc.fileName)}`,
+              'Content-Length': String(obj.size),
+              'X-Storage-Source': 'cloudflare-r2',
+              ...CORS_HEADERS,
+            },
+          });
+        }
+      } catch {
+        // Fall through to upstream proxy when R2 object read fails
+      }
+    }
+
     const isProxyableOriginal =
       doc.extractionEngine.startsWith('cf-workers') ||
       doc.gcsPath.startsWith('d1://eduguide-db/python-bulk/') ||
@@ -170,7 +260,7 @@ async function handleApiRequest(
       try {
         const safeUrl = assertPublicUrl(doc.sourceUrl);
         const originReferer = `${new URL(safeUrl).origin}/`;
-        const upstream = await fetch(safeUrl, {
+        const upstream = await fetchWithUpstreamTimeout(safeUrl, {
           redirect: 'follow',
           headers: {
             'User-Agent': 'Mozilla/5.0 (compatible; EduGuidePublicCrawler/1.0)',
@@ -179,23 +269,18 @@ async function handleApiRequest(
         });
         if (upstream.ok && upstream.body) {
           assertPublicUrl(upstream.url || safeUrl);
-          const contentType =
-            doc.fileFormat === 'pdf'
-              ? 'application/pdf'
-              : doc.fileFormat === 'hwpx'
-                ? 'application/vnd.hancom.hwpx'
-                : 'application/x-hwp';
           return new Response(upstream.body, {
             status: 200,
             headers: {
-              'Content-Type': contentType,
+              'Content-Type': contentTypeForFormat(doc.fileFormat),
               'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(doc.fileName)}`,
+              'X-Storage-Source': 'upstream-proxy',
               ...CORS_HEADERS,
             },
           });
         }
       } catch {
-        // Fallback to extracted text when upstream file is unreachable
+        // Fallback to extracted text when upstream file is unreachable or times out
       }
     }
 
@@ -205,6 +290,8 @@ async function handleApiRequest(
       headers: {
         'Content-Type': 'text/plain; charset=utf-8',
         'Content-Disposition': `attachment; filename="${doc.id}_extracted.txt"`,
+        'X-Download-Fallback': 'extracted-text',
+        'X-Storage-Source': 'd1-extracted-text',
         ...CORS_HEADERS,
       },
     });
@@ -216,6 +303,43 @@ async function handleApiRequest(
     const doc = await getGuidelineById(env.DB, docId);
     if (!doc) {
       return jsonResponse({ detail: `문서를 찾을 수 없습니다: ${docId}` }, 404);
+    }
+
+    const r2PdfKey = resolveR2Key(doc.pdfGcsPath);
+    if (env.FILES_BUCKET && r2PdfKey) {
+      try {
+        if (method === 'HEAD') {
+          const headObj = await env.FILES_BUCKET.head(r2PdfKey);
+          if (headObj) {
+            return new Response(null, {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/pdf',
+                'Content-Disposition': `inline; filename="${doc.id}.pdf"`,
+                'Content-Length': String(headObj.size),
+                'X-Storage-Source': 'cloudflare-r2',
+                ...CORS_HEADERS,
+              },
+            });
+          }
+        } else {
+          const obj = await env.FILES_BUCKET.get(r2PdfKey);
+          if (obj) {
+            return new Response(obj.body, {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/pdf',
+                'Content-Disposition': `inline; filename="${doc.id}.pdf"`,
+                'Content-Length': String(obj.size),
+                'X-Storage-Source': 'cloudflare-r2',
+                ...CORS_HEADERS,
+              },
+            });
+          }
+        }
+      } catch {
+        // Fall through to HTTP PDF URL proxy
+      }
     }
 
     const candidatePdfUrl =
@@ -237,7 +361,7 @@ async function handleApiRequest(
     try {
       const safePdfUrl = assertPublicUrl(candidatePdfUrl);
       const originReferer = `${new URL(safePdfUrl).origin}/`;
-      const upstream = await fetch(safePdfUrl, {
+      const upstream = await fetchWithUpstreamTimeout(safePdfUrl, {
         method,
         redirect: 'follow',
         headers: {
@@ -255,6 +379,7 @@ async function handleApiRequest(
       const headers: Record<string, string> = {
         'Content-Type': 'application/pdf',
         'Content-Disposition': `inline; filename="${doc.id}.pdf"`,
+        'X-Storage-Source': 'upstream-proxy',
         ...CORS_HEADERS,
       };
       const lenHeader = upstream.headers.get('content-length');
@@ -466,6 +591,89 @@ async function handleApiRequest(
     return jsonResponse({ upserted, supersededCount, rejected, totalDocs });
   }
 
+  const fileUploadMatch = path.match(/^\/api\/admin\/files\/([^/]+)$/);
+  if (fileUploadMatch && method === 'PUT') {
+    const tokenOk = await timingSafeVerify(
+      request.headers.get('X-Crawl-Token'),
+      env.CRAWL_ADMIN_TOKEN
+    );
+    if (!tokenOk) {
+      return jsonResponse({ detail: '유효하지 않은 수집 실행 토큰입니다.' }, 403);
+    }
+
+    if (!env.FILES_BUCKET) {
+      return jsonResponse(
+        {
+          detail:
+            'R2 버킷(FILES_BUCKET)이 아직 연결되지 않았습니다. Cloudflare 대시보드에서 R2 활성화 후 scripts/setup-r2-storage.ps1를 실행해 주세요.',
+        },
+        503
+      );
+    }
+
+    const docId = decodeURIComponent(fileUploadMatch[1]);
+    const doc = await getGuidelineById(env.DB, docId);
+    if (!doc) {
+      return jsonResponse({ detail: `문서를 찾을 수 없습니다: ${docId}` }, 404);
+    }
+
+    const kind = url.searchParams.get('kind') === 'pdf' ? 'pdf' : 'original';
+    const buf = await request.arrayBuffer();
+    if (buf.byteLength === 0) {
+      return jsonResponse({ detail: '업로드할 파일 본문이 비어 있습니다.' }, 400);
+    }
+    if (buf.byteLength > MAX_R2_UPLOAD_BYTES) {
+      return jsonResponse(
+        { detail: '파일 크기가 25MB R2 업로드 제한을 초과했습니다.' },
+        413
+      );
+    }
+
+    const r2Key =
+      kind === 'pdf'
+        ? `pdf/${doc.agencyId}/${doc.year}/${doc.id}.pdf`
+        : `originals/${doc.agencyId}/${doc.year}/${doc.id}.${doc.fileFormat}`;
+    const contentType =
+      kind === 'pdf' ? 'application/pdf' : contentTypeForFormat(doc.fileFormat);
+
+    await env.FILES_BUCKET.put(r2Key, buf, {
+      httpMetadata: { contentType },
+      customMetadata: {
+        docId: doc.id,
+        agencyId: doc.agencyId,
+        fileName: doc.fileName,
+      },
+    });
+
+    const r2Uri = `r2://eduguide-files/${r2Key}`;
+    const updatedDoc: GuidelineDocument =
+      kind === 'pdf'
+        ? {
+            ...doc,
+            pdfGcsPath: r2Uri,
+            pdfConverted: true,
+          }
+        : {
+            ...doc,
+            gcsPath: r2Uri,
+            fileSizeKB: Math.max(1, Math.round(buf.byteLength / 1024)),
+            ...(doc.fileFormat === 'pdf'
+              ? { pdfGcsPath: r2Uri, pdfConverted: true }
+              : {}),
+          };
+
+    await upsertGuideline(env.DB, updatedDoc);
+    return jsonResponse({
+      ok: true,
+      docId: doc.id,
+      kind,
+      r2Key,
+      gcsPath: updatedDoc.gcsPath,
+      pdfGcsPath: updatedDoc.pdfGcsPath,
+      sizeBytes: buf.byteLength,
+    });
+  }
+
   if (path === '/api/telegram/simulate' && method === 'POST') {
     const body = (await request.json().catch(() => ({}))) as { query?: string };
     const query = String(body.query ?? '').trim();
@@ -498,7 +706,7 @@ async function handleApiRequest(
 export default {
   async fetch(
     request: Request,
-    env: Env,
+    env: WorkerEnv,
     _ctx: ExecutionContext
   ): Promise<Response> {
     const url = new URL(request.url);
@@ -538,31 +746,25 @@ export default {
   },
 
   async scheduled(
-    _controller: ScheduledController,
-    env: Env,
+    controller: ScheduledController,
+    env: WorkerEnv,
     ctx: ExecutionContext
   ): Promise<void> {
-    const batchSize = 6;
-    const totalSlices = Math.max(
-      1,
-      Math.ceil(AGENCIES_WITH_BOARDS.length / batchSize)
+    const { sliceIdx, agencyIds, includeOpenGoKr } = resolveScheduledSlice(
+      controller.cron
     );
-    const sliceIdx = Math.floor(Date.now() / 86400_000) % totalSlices;
-    const agencyIds = AGENCIES_WITH_BOARDS.slice(
-      sliceIdx * batchSize,
-      (sliceIdx + 1) * batchSize
-    ).map((a) => a.id);
 
     ctx.waitUntil(
       runCrawlPipeline(env.DB, env, {
         dryRun: false,
         agencyIds,
         maxDocsPerAgency: 2,
-        includeOpenGoKr: sliceIdx === 0,
+        includeOpenGoKr,
       }).then((res) => {
         console.log(
           JSON.stringify({
             message: 'scheduled_crawl_completed',
+            cron: controller.cron ?? 'manual',
             sliceIdx,
             agencyIds,
             batchId: res.batchId,
@@ -573,4 +775,4 @@ export default {
       })
     );
   },
-} satisfies ExportedHandler<Env>;
+} satisfies ExportedHandler<WorkerEnv>;

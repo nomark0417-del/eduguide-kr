@@ -5,7 +5,7 @@ import {
   extractPostLinksFromHtml,
   parseContentDispositionFilename,
 } from './crawler';
-import worker from './index';
+import worker, { resolveScheduledSlice, type WorkerEnv } from './index';
 import {
   assertPublicUrl,
   SecurityPolicyError,
@@ -142,7 +142,96 @@ function createMemoryD1(): D1Database {
   } as unknown as D1Database;
 }
 
-function makeTestEnv(overrides: Partial<Env> = {}): Env {
+function createMemoryR2Bucket(): R2Bucket {
+  const store = new Map<
+    string,
+    { bytes: Uint8Array; httpMetadata?: R2HTTPMetadata; customMetadata?: Record<string, string> }
+  >();
+
+  return {
+    async head(key: string) {
+      const entry = store.get(key);
+      if (!entry) return null;
+      return {
+        key,
+        version: 'v1',
+        size: entry.bytes.byteLength,
+        etag: 'etag-1',
+        httpEtag: '"etag-1"',
+        uploaded: new Date(),
+        httpMetadata: entry.httpMetadata,
+        customMetadata: entry.customMetadata,
+        storageClass: 'Standard',
+        writeHttpMetadata() {},
+      } as unknown as R2Object;
+    },
+    async get(key: string) {
+      const entry = store.get(key);
+      if (!entry) return null;
+      const copy = entry.bytes.slice();
+      return {
+        key,
+        version: 'v1',
+        size: copy.byteLength,
+        etag: 'etag-1',
+        httpEtag: '"etag-1"',
+        uploaded: new Date(),
+        httpMetadata: entry.httpMetadata,
+        customMetadata: entry.customMetadata,
+        storageClass: 'Standard',
+        bodyUsed: false,
+        get body() {
+          return new ReadableStream({
+            start(controller) {
+              controller.enqueue(copy);
+              controller.close();
+            },
+          });
+        },
+        async arrayBuffer() {
+          return copy.buffer.slice(copy.byteOffset, copy.byteOffset + copy.byteLength);
+        },
+        async bytes() {
+          return copy;
+        },
+        async text() {
+          return new TextDecoder().decode(copy);
+        },
+        writeHttpMetadata() {},
+      } as unknown as R2ObjectBody;
+    },
+    async put(key: string, value: ArrayBuffer | ArrayBufferView | string | Blob | ReadableStream | null, options?: R2PutOptions) {
+      let bytes: Uint8Array = new Uint8Array(0);
+      if (value instanceof ArrayBuffer) {
+        bytes = new Uint8Array(value.slice(0));
+      } else if (ArrayBuffer.isView(value)) {
+        bytes = Uint8Array.from(
+          new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+        );
+      } else if (typeof value === 'string') {
+        bytes = new TextEncoder().encode(value);
+      }
+      store.set(key, {
+        bytes,
+        httpMetadata: options?.httpMetadata as R2HTTPMetadata | undefined,
+        customMetadata: options?.customMetadata,
+      });
+      return {
+        key,
+        version: 'v1',
+        size: bytes.byteLength,
+        etag: 'etag-1',
+        httpEtag: '"etag-1"',
+      } as unknown as R2Object;
+    },
+    async delete() {},
+    async list() {
+      return { objects: [], truncated: false, delimitedPrefixes: [] } as unknown as R2Objects;
+    },
+  } as unknown as R2Bucket;
+}
+
+function makeTestEnv(overrides: Partial<WorkerEnv> = {}): WorkerEnv {
   return {
     DB: createMemoryD1(),
     ASSETS: {
@@ -705,6 +794,324 @@ describe('Worker HTTP routes with memory D1', () => {
       expect(capturedReferer).toBe('https://www.gwe.go.kr/');
       const bytes = new Uint8Array(await dlResp.arrayBuffer());
       expect(Array.from(bytes)).toEqual([0x25, 0x50, 0x44, 0x46, 0x2d]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('covers all 18 unique agencies across 3 daily cron triggers', () => {
+    const w1 = resolveScheduledSlice('0 18 * * *');
+    const w2 = resolveScheduledSlice('10 18 * * *');
+    const w3 = resolveScheduledSlice('20 18 * * *');
+
+    expect(w1.sliceIdx).toBe(0);
+    expect(w1.includeOpenGoKr).toBe(true);
+    expect(w2.sliceIdx).toBe(1);
+    expect(w2.includeOpenGoKr).toBe(false);
+    expect(w3.sliceIdx).toBe(2);
+    expect(w3.includeOpenGoKr).toBe(false);
+
+    const combined = [...w1.agencyIds, ...w2.agencyIds, ...w3.agencyIds];
+    expect(combined).toHaveLength(18);
+    expect(new Set(combined).size).toBe(18);
+  });
+
+  it('falls back cleanly to extracted text when upstream download fails or aborts', async () => {
+    const env = makeTestEnv();
+    const upsertResp = await worker.fetch(
+      new Request('https://worker.test/api/admin/guidelines/bulk-upsert', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Crawl-Token': 'crawl-secret-ok',
+        },
+        body: JSON.stringify({
+          documents: [
+            {
+              id: 'bulk-jge-2026-deadbeef',
+              title: '2026 전남 계약제교원 운영 지침',
+              agencyId: 'jeonnam',
+              category: '인사·복무',
+              year: 2026,
+              effectiveDate: '2026-03-01',
+              status: 'active',
+              fileFormat: 'hwp',
+              fileName: 'contract.hwp',
+              fileSizeKB: 128,
+              pageCount: 4,
+              textExtracted: true,
+              pdfConverted: false,
+              extractionEngine: 'olefile-hwp-linux',
+              gcsPath: 'd1://eduguide-db/python-bulk/bulk-jge-2026-deadbeef',
+              sha256Short: 'deadbeef',
+              collectedAt: '2026-11-30 16:40 KST',
+              sourceChannel: 'agency_portal',
+              sourceUrl: 'https://www.jge.go.kr/upload/open/contract.hwp',
+              sourceBoardName: '전남교육청 공개 자료실',
+              summary: '전남 계약제교원 운영 기준',
+              tags: ['전남교육청'],
+              sections: [
+                {
+                  id: 'bulk-jge-2026-deadbeef-s1',
+                  clauseNumber: '제1조',
+                  title: '채용 절차',
+                  page: 1,
+                  content: '기간제교원 공개 채용 원칙',
+                },
+              ],
+            },
+          ],
+        }),
+      }),
+      env,
+      dummyCtx
+    );
+    expect(upsertResp.status).toBe(200);
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      throw new DOMException('The operation was aborted', 'AbortError');
+    }) as typeof fetch;
+
+    try {
+      const dlResp = await worker.fetch(
+        new Request('https://worker.test/api/guidelines/bulk-jge-2026-deadbeef/download'),
+        env,
+        dummyCtx
+      );
+      expect(dlResp.status).toBe(200);
+      expect(dlResp.headers.get('Content-Type')).toContain('text/plain');
+      expect(dlResp.headers.get('X-Download-Fallback')).toBe('extracted-text');
+      expect(dlResp.headers.get('X-Storage-Source')).toBe('d1-extracted-text');
+      const txt = await dlResp.text();
+      expect(txt).toContain('전남 계약제교원 운영 지침');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('supports optional R2 upload and serves cached original and PDF binaries from R2', async () => {
+    const envNoR2 = makeTestEnv();
+    const healthNoR2 = await (
+      await worker.fetch(new Request('https://worker.test/health'), envNoR2, dummyCtx)
+    ).json() as { modes: { r2: string; gcs: string } };
+    expect(healthNoR2.modes.r2).toBe('unconfigured');
+
+    const r2Denied = await worker.fetch(
+      new Request('https://worker.test/api/admin/files/moe-budget-2026?kind=original', {
+        method: 'PUT',
+        headers: { 'X-Crawl-Token': 'crawl-secret-ok' },
+        body: new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]),
+      }),
+      envNoR2,
+      dummyCtx
+    );
+    expect(r2Denied.status).toBe(503);
+
+    const r2Bucket = createMemoryR2Bucket();
+    const env = makeTestEnv({ FILES_BUCKET: r2Bucket });
+
+    const healthLive = await (
+      await worker.fetch(new Request('https://worker.test/health'), env, dummyCtx)
+    ).json() as { modes: { r2: string; gcs: string } };
+    expect(healthLive.modes.r2).toBe('live');
+    expect(healthLive.modes.gcs).toBe('live');
+
+    const docResp = await worker.fetch(
+      new Request('https://worker.test/api/admin/guidelines/bulk-upsert', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Crawl-Token': 'crawl-secret-ok',
+        },
+        body: JSON.stringify({
+          documents: [
+            {
+              id: 'r2-cbe-2026-11223344',
+              title: '2026 충북 교육행정 지침',
+              agencyId: 'chungbuk',
+              category: '학교회계·예산',
+              year: 2026,
+              effectiveDate: '2026-03-01',
+              status: 'active',
+              fileFormat: 'pdf',
+              fileName: 'cbe_guide.pdf',
+              fileSizeKB: 100,
+              pageCount: 5,
+              textExtracted: true,
+              pdfConverted: true,
+              extractionEngine: 'pypdf',
+              gcsPath: 'd1://eduguide-db/python-bulk/r2-cbe-2026-11223344',
+              pdfGcsPath: 'https://www.cbe.go.kr/comm/nttFileDownload.do?fileKey=xyz',
+              sha256Short: '11223344',
+              collectedAt: '2026-11-30 16:45 KST',
+              sourceChannel: 'agency_portal',
+              sourceUrl: 'https://www.cbe.go.kr/comm/nttFileDownload.do?fileKey=xyz',
+              sourceBoardName: '충북교육청 공개 자료실',
+              summary: '충북 지침 요약',
+              tags: ['충북교육청'],
+              sections: [],
+            },
+          ],
+        }),
+      }),
+      env,
+      dummyCtx
+    );
+    expect(docResp.status).toBe(200);
+
+    const authFail = await worker.fetch(
+      new Request('https://worker.test/api/admin/files/r2-cbe-2026-11223344?kind=original', {
+        method: 'PUT',
+        body: new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]),
+      }),
+      env,
+      dummyCtx
+    );
+    expect(authFail.status).toBe(403);
+
+    const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]);
+    const uploadResp = await worker.fetch(
+      new Request('https://worker.test/api/admin/files/r2-cbe-2026-11223344?kind=original', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/pdf',
+          'X-Crawl-Token': 'crawl-secret-ok',
+        },
+        body: pdfBytes,
+      }),
+      env,
+      dummyCtx
+    );
+    expect(uploadResp.status).toBe(200);
+    const uploadJson = (await uploadResp.json()) as {
+      ok: boolean;
+      gcsPath: string;
+      pdfGcsPath: string;
+    };
+    expect(uploadJson.ok).toBe(true);
+    expect(uploadJson.gcsPath).toBe('r2://eduguide-files/originals/chungbuk/2026/r2-cbe-2026-11223344.pdf');
+    expect(uploadJson.pdfGcsPath).toBe(uploadJson.gcsPath);
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      throw new Error('Upstream fetch must not run when cached in R2');
+    }) as typeof fetch;
+
+    try {
+      const r2Dl = await worker.fetch(
+        new Request('https://worker.test/api/guidelines/r2-cbe-2026-11223344/download'),
+        env,
+        dummyCtx
+      );
+      expect(r2Dl.status).toBe(200);
+      expect(r2Dl.headers.get('X-Storage-Source')).toBe('cloudflare-r2');
+      expect(new Uint8Array(await r2Dl.arrayBuffer())).toEqual(pdfBytes);
+
+      const r2HeadPdf = await worker.fetch(
+        new Request('https://worker.test/api/guidelines/r2-cbe-2026-11223344/pdf', {
+          method: 'HEAD',
+        }),
+        env,
+        dummyCtx
+      );
+      expect(r2HeadPdf.status).toBe(200);
+      expect(r2HeadPdf.headers.get('X-Storage-Source')).toBe('cloudflare-r2');
+      expect(r2HeadPdf.headers.get('Content-Length')).toBe(String(pdfBytes.byteLength));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('sends top 5 matched docs with table context to Gemini RAG', async () => {
+    const originalFetch = globalThis.fetch;
+    let sentPrompt = '';
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      if (urlStr.includes('generativelanguage.googleapis.com')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+          contents?: Array<{ parts?: Array<{ text?: string }> }>;
+        };
+        sentPrompt = parsed.contents?.[0]?.parts?.[0]?.text ?? '';
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: '[1] 기준에 따라 처리합니다.' }] } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${urlStr}`);
+    }) as typeof fetch;
+
+    try {
+      const env = makeTestEnv({ GEMINI_API_KEY: 'test-gemini-key' });
+      const bulkDocs = [1, 2, 3, 4, 5].map((i) => ({
+        id: `rag-doc-${i}`,
+        title: `2026 학교안전 매뉴얼 ${i}`,
+        agencyId: 'moe',
+        category: '시설·안전',
+        year: 2026,
+        effectiveDate: '2026-03-01',
+        status: 'active',
+        fileFormat: 'hwpx',
+        fileName: `safety_${i}.hwpx`,
+        fileSizeKB: 256,
+        pageCount: 5,
+        textExtracted: true,
+        pdfConverted: false,
+        extractionEngine: 'hwpx-xml-linux',
+        gcsPath: `d1://eduguide-db/python-bulk/rag-doc-${i}`,
+        sha256Short: `0000000${i}`,
+        collectedAt: '2026-11-30 16:45 KST',
+        sourceChannel: 'agency_portal',
+        sourceUrl: `https://www.moe.go.kr/upload/safety_${i}.hwpx`,
+        sourceBoardName: '교육부 공개 자료실',
+        summary: `학교안전 특화 기준 ${i}`,
+        tags: ['교육부'],
+        sections: [
+          {
+            id: `rag-doc-${i}-s1`,
+            clauseNumber: `제${i}조`,
+            title: '학교안전점검 기준',
+            page: 1,
+            content: `특수키워드학교안전배치기준 상세 내용 ${i} `.repeat(15),
+            table: {
+              caption: '배치 인원 기준표',
+              headers: ['구분', '인원'],
+              rows: [['30명 이상', '2명']],
+            },
+          },
+        ],
+      }));
+
+      await worker.fetch(
+        new Request('https://worker.test/api/admin/guidelines/bulk-upsert', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Crawl-Token': 'crawl-secret-ok',
+          },
+          body: JSON.stringify({ documents: bulkDocs }),
+        }),
+        env,
+        dummyCtx
+      );
+
+      const ragResp = await worker.fetch(
+        new Request('https://worker.test/api/rag/ask', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: '특수키워드학교안전배치기준' }),
+        }),
+        env,
+        dummyCtx
+      );
+      expect(ragResp.status).toBe(200);
+      const ragJson = (await ragResp.json()) as { citations: unknown[] };
+      expect(ragJson.citations).toHaveLength(5);
+      expect(sentPrompt).toContain('[5]');
+      expect(sentPrompt).toContain('배치 인원 기준표');
     } finally {
       globalThis.fetch = originalFetch;
     }

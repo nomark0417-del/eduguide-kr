@@ -5,7 +5,8 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -14,6 +15,7 @@ from app.crawlers.portal_crawler import (
     DiscoveredGuidelineFile,
     PortalCrawler,
     extract_year_and_effective_date,
+    is_preview_or_html_url,
 )
 from app.data.seed_catalog import AGENCIES, AGENCY_MAP
 from app.models import (
@@ -160,6 +162,36 @@ def build_guideline_document_from_bytes(
     )
 
 
+def _content_type_for_format(file_format: str) -> str:
+    fmt = file_format.lower().lstrip(".")
+    if fmt == "pdf":
+        return "application/pdf"
+    if fmt == "hwpx":
+        return "application/vnd.hancom.hwpx"
+    return "application/x-hwp"
+
+
+async def _upload_binary_to_r2(
+    client: httpx.AsyncClient,
+    base_url: str,
+    admin_token: str,
+    doc_id: str,
+    raw_bytes: bytes,
+    file_format: str,
+) -> Tuple[bool, str]:
+    resp = await client.put(
+        f"{base_url}/api/admin/files/{quote(doc_id, safe='')}?kind=original",
+        headers={
+            "Content-Type": _content_type_for_format(file_format),
+            "X-Crawl-Token": admin_token,
+        },
+        content=raw_bytes,
+    )
+    if resp.status_code == 200:
+        return True, ""
+    return False, f"HTTP {resp.status_code}: {resp.text[:160]}"
+
+
 async def run_bulk_sync(
     worker_url: str,
     agencies_arg: str,
@@ -169,6 +201,9 @@ async def run_bulk_sync(
     batch_size: int,
     delay: float,
     dry_run: bool,
+    upgrade_metadata_only: bool = True,
+    upload_r2: str = "auto",
+    backfill_r2: bool = False,
 ) -> int:
     base_url = worker_url.rstrip("/")
     admin_token = os.environ.get("CRAWL_ADMIN_TOKEN", "").strip()
@@ -198,7 +233,20 @@ async def run_bulk_sync(
 
     existing_by_url: Dict[str, Dict[str, str]] = {}
     existing_agency_ids: set[str] = set()
+    metadata_only_docs: List[Dict[str, Any]] = []
+    r2_backfill_candidates: List[Dict[str, Any]] = []
+    r2_enabled = upload_r2 == "always"
+
     async with httpx.AsyncClient(timeout=25.0) as client:
+        if upload_r2 == "auto" and not dry_run:
+            try:
+                hr = await client.get(f"{base_url}/health")
+                if hr.status_code == 200:
+                    modes = hr.json().get("modes") or {}
+                    r2_enabled = modes.get("r2") == "live"
+            except Exception as exc:
+                print(f"[경고] /health R2 상태 조회 실패(건너뜀): {exc}", flush=True)
+
         try:
             r = await client.get(f"{base_url}/api/guidelines?activeOnly=false")
             if r.status_code == 200:
@@ -207,12 +255,28 @@ async def run_bulk_sync(
                     if aid:
                         existing_agency_ids.add(aid)
                     s_url = str(doc.get("sourceUrl") or "")
+                    engine = str(doc.get("extractionEngine") or "")
+                    gcs_path = str(doc.get("gcsPath") or "")
                     if s_url:
                         existing_by_url[s_url] = {
                             "id": str(doc.get("id") or ""),
-                            "engine": str(doc.get("extractionEngine") or ""),
+                            "engine": engine,
+                            "gcsPath": gcs_path,
                         }
-            print(f"[사전 조회] 원격 D1 기존 문서 {len(existing_by_url)}건 확인", flush=True)
+                    if engine == "cf-workers-metadata-crawler" and s_url:
+                        metadata_only_docs.append(doc)
+                    if (
+                        not gcs_path.startswith("r2://")
+                        and gcs_path.startswith("d1://eduguide-db/")
+                        and s_url.startswith("http")
+                        and not is_preview_or_html_url(s_url)
+                    ):
+                        r2_backfill_candidates.append(doc)
+            print(
+                f"[사전 조회] 원격 D1 기존 문서 {len(existing_by_url)}건 확인 "
+                f"(메타전용 {len(metadata_only_docs)}건, R2백필후보 {len(r2_backfill_candidates)}건, R2={'live' if r2_enabled else 'off'})",
+                flush=True,
+            )
         except Exception as exc:
             print(f"[경고] 원격 기존 문서 목록 조회 실패(계속 진행): {exc}", flush=True)
 
@@ -232,6 +296,45 @@ async def run_bulk_sync(
         on_agency_done=_on_agency_done,
     )
 
+    if not dry_run and upgrade_metadata_only and metadata_only_docs:
+        discovered_urls = {item.file_url for item in discovered}
+        queued_upgrades = 0
+        target_set = set(target_agency_ids)
+        for mdoc in metadata_only_docs:
+            aid = str(mdoc.get("agencyId") or "").strip()
+            s_url = str(mdoc.get("sourceUrl") or "").strip()
+            if (
+                aid in target_set
+                and s_url
+                and s_url not in discovered_urls
+                and not is_preview_or_html_url(s_url)
+            ):
+                parsed = urlparse(s_url)
+                origin_url = (
+                    f"{parsed.scheme}://{parsed.netloc}/"
+                    if parsed.scheme and parsed.netloc
+                    else s_url
+                )
+                discovered.append(
+                    DiscoveredGuidelineFile(
+                        agency_id=aid,
+                        board_url=origin_url,
+                        board_name=str(mdoc.get("sourceBoardName") or f"{aid} 공개 자료실"),
+                        title=str(mdoc.get("title") or mdoc.get("fileName") or "공개 지침"),
+                        file_url=s_url,
+                        file_format=str(mdoc.get("fileFormat") or "unknown"),
+                        file_name=str(mdoc.get("fileName") or f"{aid}_guideline.pdf"),
+                        source_channel=str(mdoc.get("sourceChannel") or "agency_portal"),
+                    )
+                )
+                discovered_urls.add(s_url)
+                queued_upgrades += 1
+        if queued_upgrades > 0:
+            print(
+                f"[메타 보강 큐] 기존 cf-workers-metadata-crawler 문서 {queued_upgrades}건 직접 보강 대기열 추가",
+                flush=True,
+            )
+
     per_agency_disc: Dict[str, int] = {}
     for item in discovered:
         per_agency_disc[item.agency_id] = per_agency_disc.get(item.agency_id, 0) + 1
@@ -249,6 +352,7 @@ async def run_bulk_sync(
 
     max_file_bytes = max(1, max_file_mb) * 1024 * 1024
     prepared_docs: List[GuidelineDocument] = []
+    prepared_raw_bytes: Dict[str, Tuple[bytes, str]] = {}
     skipped_fulltext = 0
     skipped_unsupported = 0
     upgraded_candidates = 0
@@ -297,6 +401,8 @@ async def run_bulk_sync(
         if doc.text_extracted:
             extracted_count += 1
         prepared_docs.append(doc)
+        if r2_enabled:
+            prepared_raw_bytes[doc.id] = (raw_bytes, doc.file_format)
         mode_tag = "보강" if existing_id else "신규"
         print(
             f"  [추출 {idx}/{len(discovered)}] [{mode_tag}] {doc.agency_id} · {doc.file_name[:35]} "
@@ -304,80 +410,155 @@ async def run_bulk_sync(
             flush=True,
         )
 
-    if not prepared_docs:
-        print(
-            f"[완료] 업로드할 신규/보강 문서가 없습니다. "
-            f"(기존 본문보유 건너뜀 {skipped_fulltext}건, 포맷미지원 {skipped_unsupported}건, 다운로드 오류 {download_errors}건)",
-            flush=True,
-        )
-        return 0
-
     total_upserted = 0
     total_superseded = 0
     total_rejected = 0
-    last_total_docs = 0
-    chunk_size = max(1, min(50, batch_size))
-    total_chunks = (len(prepared_docs) + chunk_size - 1) // chunk_size
+    last_total_docs = len(existing_by_url)
+    r2_uploaded_count = 0
+    r2_failed_count = 0
+    uploaded_r2_ids: set[str] = set()
 
-    now_kst = dt.datetime.now(KST_TZ)
-    covered_agencies = len(existing_agency_ids | {d.agency_id for d in prepared_docs})
-    final_summary = CrawlBatchSummary(
-        batchId=f"pybulk-{now_kst.strftime('%Y-%m-%d-%H%M%S')}",
-        scheduledCron="매일 03:00 (KST) · 6개 기관 순환 + Python 본문 대량 수집",
-        lastRunAt=now_kst.strftime("%Y-%m-%d %H:%M KST"),
-        nextRunAt=_compute_next_daily_kst_0300(now_kst),
-        agenciesCovered=covered_agencies,
-        totalAgencies=len(AGENCIES),
-        publicOnlyVerified=(len(blocked_urls) == 0),
-        gcsBucket="d1://eduguide-db (Python Full-Text Sync)",
-        firestoreCollection="D1:guidelines",
-    )
+    if prepared_docs:
+        chunk_size = max(1, min(50, batch_size))
+        total_chunks = (len(prepared_docs) + chunk_size - 1) // chunk_size
 
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        for chunk_idx in range(total_chunks):
-            start = chunk_idx * chunk_size
-            chunk = prepared_docs[start : start + chunk_size]
-            payload = {
-                "documents": [
-                    doc.model_dump(by_alias=True, exclude_none=True) for doc in chunk
-                ]
-            }
-            if chunk_idx == total_chunks - 1:
-                payload["batchSummary"] = final_summary.model_dump(
-                    by_alias=True, exclude_none=True
+        now_kst = dt.datetime.now(KST_TZ)
+        covered_agencies = len(existing_agency_ids | {d.agency_id for d in prepared_docs})
+        final_summary = CrawlBatchSummary(
+            batchId=f"pybulk-{now_kst.strftime('%Y-%m-%d-%H%M%S')}",
+            scheduledCron="매일 03:00~04:00 (KST) · 전국 18개 기관 자동 수집 + Python 본문 동기화",
+            lastRunAt=now_kst.strftime("%Y-%m-%d %H:%M KST"),
+            nextRunAt=_compute_next_daily_kst_0300(now_kst),
+            agenciesCovered=covered_agencies,
+            totalAgencies=len(AGENCIES),
+            publicOnlyVerified=(len(blocked_urls) == 0),
+            gcsBucket="r2://eduguide-files (R2 Binary Cache)" if r2_enabled else "d1://eduguide-db (Python Full-Text Sync)",
+            firestoreCollection="D1:guidelines",
+        )
+
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            for chunk_idx in range(total_chunks):
+                start = chunk_idx * chunk_size
+                chunk = prepared_docs[start : start + chunk_size]
+                payload = {
+                    "documents": [
+                        doc.model_dump(by_alias=True, exclude_none=True) for doc in chunk
+                    ]
+                }
+                if chunk_idx == total_chunks - 1:
+                    payload["batchSummary"] = final_summary.model_dump(
+                        by_alias=True, exclude_none=True
+                    )
+
+                resp = await client.post(
+                    f"{base_url}/api/admin/guidelines/bulk-upsert",
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Crawl-Token": admin_token,
+                    },
+                    json=payload,
                 )
-
-            resp = await client.post(
-                f"{base_url}/api/admin/guidelines/bulk-upsert",
-                headers={
-                    "Content-Type": "application/json",
-                    "X-Crawl-Token": admin_token,
-                },
-                json=payload,
-            )
-            if resp.status_code != 200:
+                if resp.status_code != 200:
+                    print(
+                        f"[오류] D1 일괄 적재 실패 (배치 {chunk_idx + 1}/{total_chunks}, HTTP {resp.status_code}): {resp.text[:300]}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return 1
+                res_json = resp.json()
+                total_upserted += int(res_json.get("upserted", 0))
+                total_superseded += int(res_json.get("supersededCount", 0))
+                total_rejected += len(res_json.get("rejected") or [])
+                last_total_docs = int(res_json.get("totalDocs", last_total_docs))
                 print(
-                    f"[오류] D1 일괄 적재 실패 (배치 {chunk_idx + 1}/{total_chunks}, HTTP {resp.status_code}): {resp.text[:300]}",
-                    file=sys.stderr,
+                    f"[D1 적재 배치 {chunk_idx + 1}/{total_chunks}] "
+                    f"적재 {res_json.get('upserted', 0)}건, 자동폐지 {res_json.get('supersededCount', 0)}건",
                     flush=True,
                 )
-                return 1
-            res_json = resp.json()
-            total_upserted += int(res_json.get("upserted", 0))
-            total_superseded += int(res_json.get("supersededCount", 0))
-            total_rejected += len(res_json.get("rejected") or [])
-            last_total_docs = int(res_json.get("totalDocs", last_total_docs))
+
+            if r2_enabled and prepared_raw_bytes:
+                for doc_id, (raw_bytes, fmt) in prepared_raw_bytes.items():
+                    ok, err_detail = await _upload_binary_to_r2(
+                        client, base_url, admin_token, doc_id, raw_bytes, fmt
+                    )
+                    if ok:
+                        r2_uploaded_count += 1
+                        uploaded_r2_ids.add(doc_id)
+                    else:
+                        r2_failed_count += 1
+                        print(f"  [R2 업로드 경고] {doc_id} -> {err_detail}", flush=True)
+    else:
+        print(
+            f"[안내] D1에 새로 적재·보강할 문서가 없습니다. "
+            f"(기존 본문보유 건너뜀 {skipped_fulltext}건, 포맷미지원 {skipped_unsupported}건, 다운로드 오류 {download_errors}건)",
+            flush=True,
+        )
+
+    if backfill_r2:
+        if not r2_enabled:
             print(
-                f"[D1 적재 배치 {chunk_idx + 1}/{total_chunks}] "
-                f"적재 {res_json.get('upserted', 0)}건, 자동폐지 {res_json.get('supersededCount', 0)}건",
+                "[안내] R2 스토리지가 아직 활성화되지 않아(--health modes.r2 != 'live') R2 백필을 건너뛰었습니다.",
                 flush=True,
             )
+        else:
+            target_set = set(target_agency_ids)
+            pending_backfill = [
+                d
+                for d in r2_backfill_candidates
+                if str(d.get("id") or "") not in uploaded_r2_ids
+                and str(d.get("agencyId") or "") in target_set
+            ]
+            print(
+                f"[R2 백필 시작] 대상 {len(pending_backfill)}건 원본 바이너리 업로드 진행",
+                flush=True,
+            )
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                for bdoc in pending_backfill:
+                    doc_id = str(bdoc.get("id") or "")
+                    s_url = str(bdoc.get("sourceUrl") or "")
+                    fmt = str(bdoc.get("fileFormat") or "pdf")
+                    if not doc_id or not s_url:
+                        continue
+                    try:
+                        parsed = urlparse(s_url)
+                        referer = (
+                            f"{parsed.scheme}://{parsed.netloc}/"
+                            if parsed.scheme and parsed.netloc
+                            else None
+                        )
+                        raw_bytes, _sha, _name, detected_fmt = (
+                            await crawler.download_file_with_meta(
+                                s_url,
+                                fallback_format=fmt,
+                                max_file_bytes=max_file_bytes,
+                                referer=referer,
+                            )
+                        )
+                        ok, err_detail = await _upload_binary_to_r2(
+                            client,
+                            base_url,
+                            admin_token,
+                            doc_id,
+                            raw_bytes,
+                            detected_fmt or fmt,
+                        )
+                        if ok:
+                            r2_uploaded_count += 1
+                            uploaded_r2_ids.add(doc_id)
+                            print(f"  [R2 백필 완료] {doc_id}", flush=True)
+                        else:
+                            r2_failed_count += 1
+                            print(f"  [R2 백필 실패] {doc_id} -> {err_detail}", flush=True)
+                    except Exception as exc:
+                        r2_failed_count += 1
+                        print(f"  [R2 백필 오류] {doc_id} -> {exc}", flush=True)
 
     print(
         f"\n=== Python 본문 대량 수집 완료 ===\n"
         f"  - 탐색 첨부파일: {len(discovered)}건 (신규/보강 대상 {len(prepared_docs)}건, 기존보강 {upgraded_candidates}건)\n"
         f"  - 본문 텍스트 추출 성공: {extracted_count}/{len(prepared_docs)}건\n"
         f"  - D1 반영 결과: 적재 {total_upserted}건, 자동폐지 {total_superseded}건, 거부 {total_rejected}건\n"
+        f"  - R2 바이너리 업로드: 성공 {r2_uploaded_count}건, 실패 {r2_failed_count}건\n"
         f"  - 건너뜀/오류: 기존 본문중복 {skipped_fulltext}건, 포맷미지원 {skipped_unsupported}건, 다운로드오류 {download_errors}건, 게시판오류 {len(crawl_errors)}건\n"
         f"  - 현재 원격 D1 전체 문서 수: {last_total_docs}건",
         flush=True,
@@ -397,6 +578,23 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=10)
     parser.add_argument("--delay", type=float, default=0.2)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--upgrade-metadata-only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="게시판 최신 페이지에 없더라도 기존 cf-workers-metadata-crawler 문서를 직접 보강합니다.",
+    )
+    parser.add_argument(
+        "--upload-r2",
+        choices=["auto", "always", "never"],
+        default="auto",
+        help="수집된 원본 바이너리의 R2 업로드 여부 (/health modes.r2 기준 auto 감지)",
+    )
+    parser.add_argument(
+        "--backfill-r2",
+        action="store_true",
+        help="R2 활성화 시 기존 D1 문서의 원본 바이너리도 함께 다운로드해 R2에 백필합니다.",
+    )
     return parser.parse_args(argv)
 
 
@@ -412,6 +610,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             batch_size=args.batch_size,
             delay=args.delay,
             dry_run=args.dry_run,
+            upgrade_metadata_only=args.upgrade_metadata_only,
+            upload_r2=args.upload_r2,
+            backfill_r2=args.backfill_r2,
         )
     )
 

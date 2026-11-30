@@ -114,9 +114,10 @@ export async function askGeminiRag(
   });
 
   const legalBasis = findLegalBasisForQuery(trimmed, MOCK_LAW_BUNDLES, 3);
-  const topDocs = currentMatches.slice(0, 3);
+  const topDocs = currentMatches.slice(0, 5);
   const citations: RagCitation[] = [];
   const keyPoints: string[] = [];
+  const ragContextBlocks: string[] = [];
 
   topDocs.forEach((doc, idx) => {
     const agency = getAgencyById(doc.agencyId);
@@ -124,6 +125,11 @@ export async function askGeminiRag(
     const section =
       doc.sections.find((s) => s.id === snippet?.sectionId) ?? doc.sections[0];
     const index = idx + 1;
+    const sectionId = section?.id ?? `${doc.id}-s1`;
+    const clauseNumber = section?.clauseNumber ?? '요약';
+    const sectionTitle = section?.title ?? doc.title;
+    const page = section?.page ?? 1;
+    const excerptText = snippet?.text ?? doc.summary;
 
     citations.push({
       index,
@@ -131,14 +137,34 @@ export async function askGeminiRag(
       docTitle: doc.title,
       agencyShortName: agency.shortName,
       year: doc.year,
-      sectionId: section?.id ?? `${doc.id}-s1`,
-      clauseNumber: section?.clauseNumber ?? '요약',
-      page: section?.page ?? 1,
-      excerpt: snippet?.text ?? doc.summary,
+      sectionId,
+      clauseNumber,
+      page,
+      excerpt: excerptText,
     });
 
     keyPoints.push(
-      `[${index}] ${agency.shortName}(${doc.year}) · ${section?.clauseNumber ?? '요약'} ${section?.title ?? doc.title} (p.${section?.page ?? 1}): ${snippet?.text ?? doc.summary}`
+      `[${index}] ${agency.shortName}(${doc.year}) · ${clauseNumber} ${sectionTitle} (p.${page}): ${excerptText}`
+    );
+
+    const richBody = (section?.content || doc.summary)
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 600);
+    let tableNote = '';
+    if (section?.table) {
+      const hdr = section.table.headers.slice(0, 6).join(' | ');
+      const rowPreview = section.table.rows
+        .slice(0, 4)
+        .map((r) => r.slice(0, 6).join(' | '))
+        .join(' ; ');
+      tableNote = `\n  [표: ${section.table.caption}] 헤더(${hdr}) / 행(${rowPreview})`.slice(
+        0,
+        300
+      );
+    }
+    ragContextBlocks.push(
+      `[${index}] 기관: ${agency.name} (${doc.year}) · 문서: ${doc.title} · ${clauseNumber} ${sectionTitle} (p.${page})\n  내용: ${richBody}${tableNote}`
     );
   });
 
@@ -151,7 +177,7 @@ export async function askGeminiRag(
 
   if (apiKey && (topDocs.length > 0 || legalBasis.length > 0)) {
     const contextLines = [
-      ...keyPoints,
+      ...ragContextBlocks,
       ...legalBasis.map(
         (b) => `[법령] ${b.lawName} ${b.articleNumber} (${b.articleTitle}): ${b.summary}`
       ),
@@ -159,7 +185,7 @@ export async function askGeminiRag(
 
     const prompt = [
       '당신은 대한민국 교육부 및 17개 시도교육청 공개 지침 안내 어시스턴트입니다.',
-      '아래 제공된 현행 지침과 법령 근거만을 바탕으로 질문에 간결하고 정확하게 한국어 2~3문장으로 답하세요.',
+      '아래 제공된 현행 지침과 법령 근거만을 바탕으로 질문에 간결하고 정확하게 한국어 2~4문장으로 답하고, 인용 번호([1], [2] 등)와 기관명·기준 수치를 명확히 밝혀 주세요.',
       '근거에 없는 수치나 처분 기준을 임의로 지어내지 마세요.',
       '',
       `질의: ${trimmed}`,
@@ -172,7 +198,7 @@ export async function askGeminiRag(
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
       generationConfig: {
         temperature: 0.2,
-        maxOutputTokens: 512,
+        maxOutputTokens: 768,
         thinkingConfig: { thinkingBudget: 0 },
       },
     };
