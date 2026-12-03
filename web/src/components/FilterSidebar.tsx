@@ -28,6 +28,7 @@ import type {
 interface FilterSidebarProps {
   filters: SearchFilters;
   allDocs: GuidelineDocument[];
+  agencyMatchCounts?: Record<string, number>;
   onChange: (next: SearchFilters) => void;
   onReset: () => void;
   mobileOpen: boolean;
@@ -45,6 +46,7 @@ const SOURCE_CHANNELS: SourceChannel[] = [
 export const FilterSidebar: React.FC<FilterSidebarProps> = ({
   filters,
   allDocs,
+  agencyMatchCounts,
   onChange,
   onReset,
   mobileOpen,
@@ -81,10 +83,14 @@ export const FilterSidebar: React.FC<FilterSidebarProps> = ({
     return Array.from(set).sort((a, b) => b - a);
   }, [allDocs]);
 
-  const countByAgency = (agencyId: string) =>
-    allDocs.filter(
+  const countByAgency = (agencyId: string) => {
+    if (agencyMatchCounts && agencyId in agencyMatchCounts) {
+      return agencyMatchCounts[agencyId];
+    }
+    return allDocs.filter(
       (d) => d.agencyId === agencyId && (!filters.activeOnly || d.status !== 'deprecated')
     ).length;
+  };
 
   const countByCategory = (cat: GuidelineCategory) =>
     allDocs.filter(

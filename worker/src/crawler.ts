@@ -9,6 +9,11 @@ import type {
   GuidelineDocument,
   SourceChannel,
 } from '../../web/src/types/guideline';
+import {
+  expandTokenAliases,
+  normalizeKoreanSearchText,
+  tokenizeQuery,
+} from '../../web/src/utils/search';
 import { AGENCIES_WITH_BOARDS } from './data/agencyBoards';
 import {
   applyLifecycleSuperseding,
@@ -1157,6 +1162,65 @@ function computeNextDailyKst0300(now: Date): string {
   return `${datePart} 03:00 KST`;
 }
 
+export function buildPaginatedBoardUrl(boardUrl: string, page: number): string {
+  if (page <= 1) return boardUrl;
+  let parsed: URL;
+  try {
+    parsed = new URL(boardUrl);
+  } catch {
+    return boardUrl;
+  }
+
+  const lowerPath = parsed.pathname.toLowerCase();
+  if (lowerPath.includes('boardcnts/list')) {
+    parsed.searchParams.set('page', String(page));
+    if (!parsed.searchParams.has('type')) {
+      parsed.searchParams.set('type', 'default');
+    }
+  } else if (lowerPath.includes('/bbs/list.do') && !lowerPath.includes('boardcnts/list')) {
+    parsed.searchParams.set('pageIndex', String(page));
+  } else if (lowerPath.includes('selectnttlist.do')) {
+    parsed.searchParams.set('currPage', String(page));
+  } else if (lowerPath.includes('bd_selectbbslist.do')) {
+    parsed.searchParams.set('q_currPage', String(page));
+  } else if (lowerPath.includes('list.jje') || lowerPath.includes('list.jbe')) {
+    parsed.searchParams.set('startPage', String(page));
+  } else {
+    parsed.searchParams.set('page', String(page));
+  }
+
+  return parsed.toString();
+}
+
+function scorePostTitleForQuery(title: string, queryTokens: string[]): number {
+  if (queryTokens.length === 0 || !title) return 0;
+  const lower = title.toLowerCase();
+  const compact = normalizeKoreanSearchText(lower);
+  let score = 0;
+  for (const tok of queryTokens) {
+    const t = tok.toLowerCase();
+    const compactTok = normalizeKoreanSearchText(t);
+    if (lower.includes(t) || (compactTok.length > 0 && compact.includes(compactTok))) {
+      score += 6;
+      continue;
+    }
+    const aliases = expandTokenAliases(t);
+    if (
+      aliases.some((alias) => {
+        if (alias === t || alias === compactTok) return false;
+        const normAlias = normalizeKoreanSearchText(alias);
+        return (
+          lower.includes(alias) ||
+          (normAlias.length >= 2 && compact.includes(normAlias))
+        );
+      })
+    ) {
+      score += 3;
+    }
+  }
+  return score;
+}
+
 export async function runCrawlPipeline(
   db: D1Database,
   env: Env,
@@ -1167,6 +1231,8 @@ export async function runCrawlPipeline(
   const batchId = `batch-${kstStr.slice(0, 10)}-${kstStr.slice(11).replace(/:/g, '')}`;
   const dryRun = request.dryRun ?? true;
   const maxDocsPerAgency = Math.min(20, Math.max(1, request.maxDocsPerAgency ?? 2));
+  const maxPages = Math.min(3, Math.max(1, request.maxPages ?? 1));
+  const queryTokens = tokenizeQuery((request.query ?? '').trim());
   const includeOpenGoKr = request.includeOpenGoKr ?? true;
 
   const targetAgencies =
@@ -1226,17 +1292,48 @@ export async function runCrawlPipeline(
 
   const discoveredItems: DiscoveredGuidelineFile[] = [];
   const MAX_OUTBOUND_FETCHES = 42;
+  const PROBE_RESERVE_PER_ITEM = 2;
   let outboundFetches = 0;
   let budgetExhausted = false;
+  const earlySkippedUrls = new Set<string>();
 
-  for (const agency of targetAgencies) {
-    if (budgetExhausted) break;
+  for (let agencyIdx = 0; agencyIdx < targetAgencies.length; agencyIdx += 1) {
+    const agency = targetAgencies[agencyIdx];
     const agencyItems: DiscoveredGuidelineFile[] = [];
-    const seenUrls = new Set<string>();
+    const remainingDiscoveryBudget = (extraReserveItems = 0): number =>
+      MAX_OUTBOUND_FETCHES -
+      outboundFetches -
+      (discoveredItems.length + agencyItems.length + extraReserveItems) *
+        PROBE_RESERVE_PER_ITEM;
 
-    for (const boardUrl of agency.boardUrls) {
-      if (outboundFetches >= MAX_OUTBOUND_FETCHES) {
-        budgetExhausted = true;
+    if (remainingDiscoveryBudget() <= 0) {
+      budgetExhausted = true;
+      break;
+    }
+
+    const seenUrls = new Set<string>();
+    const boardQuota = Math.max(
+      1,
+      Math.ceil(maxDocsPerAgency / Math.max(1, agency.boardUrls.length))
+    );
+    const remainingAgencies = targetAgencies.length - agencyIdx;
+    const availForAgency = remainingDiscoveryBudget();
+    const agencyStartFetches = outboundFetches;
+    const agencyDiscoveryCap =
+      remainingAgencies <= 1
+        ? availForAgency
+        : Math.max(4, Math.floor(availForAgency / remainingAgencies));
+
+    for (let boardIdx = 0; boardIdx < agency.boardUrls.length; boardIdx += 1) {
+      const boardUrl = agency.boardUrls[boardIdx];
+      const agencyRemainingBudget = Math.min(
+        remainingDiscoveryBudget(),
+        agencyDiscoveryCap - (outboundFetches - agencyStartFetches)
+      );
+      if (agencyRemainingBudget <= 0) {
+        if (remainingDiscoveryBudget() <= 0) {
+          budgetExhausted = true;
+        }
         break;
       }
 
@@ -1250,95 +1347,185 @@ export async function runCrawlPipeline(
         continue;
       }
 
+      const remainingBoards = Math.max(1, agency.boardUrls.length - boardIdx);
+      const remainingAgency = maxDocsPerAgency - agencyItems.length;
+      if (remainingAgency <= 0) break;
+      const curBoardCap = Math.min(
+        remainingAgency,
+        Math.max(boardQuota, Math.ceil(remainingAgency / remainingBoards))
+      );
+      const boardStartFetches = outboundFetches;
+      const boardDiscoveryCap =
+        remainingBoards <= 1
+          ? agencyRemainingBudget
+          : Math.max(2, Math.floor(agencyRemainingBudget / remainingBoards));
+      let boardCollected = 0;
+      const seenPostUrls = new Set<string>();
       const boardName = `${agency.name} 공개 자료실`;
-      let listHtml = '';
-      try {
-        outboundFetches += 1;
-        const resp = await fetchWithTimeout(safeBoard, {
-          redirect: 'follow',
-          headers: { 'User-Agent': CRAWLER_USER_AGENT },
-        });
-        if (!resp.ok) {
-          errors.push(`${agency.id} (${safeBoard}): HTTP ${resp.status}`);
-          continue;
-        }
-        listHtml = await resp.text();
-      } catch (err) {
-        errors.push(
-          `${agency.id} (${safeBoard}): ${err instanceof Error ? err.message : String(err)}`
-        );
-        continue;
-      }
 
-      for (const directItem of extractLinksFromHtml(
-        listHtml,
-        safeBoard,
-        agency.id,
-        boardName,
-        maxDocsPerAgency - agencyItems.length
-      )) {
-        if (!seenUrls.has(directItem.fileUrl)) {
-          seenUrls.add(directItem.fileUrl);
-          agencyItems.push(directItem);
-        }
-      }
+      const canFetchInBoard = (reserveExtra = 0): boolean =>
+        remainingDiscoveryBudget() - reserveExtra > 0 &&
+        outboundFetches - agencyStartFetches + reserveExtra < agencyDiscoveryCap &&
+        outboundFetches - boardStartFetches + reserveExtra < boardDiscoveryCap;
 
-      if (agencyItems.length < maxDocsPerAgency) {
-        const posts = extractPostLinksFromHtml(
-          listHtml,
-          safeBoard,
-          maxDocsPerAgency * 2
-        );
-        for (const post of posts) {
-          if (agencyItems.length >= maxDocsPerAgency) break;
-          if (outboundFetches >= MAX_OUTBOUND_FETCHES) {
+      for (let pageNum = 1; pageNum <= maxPages; pageNum += 1) {
+        if (
+          !canFetchInBoard() ||
+          agencyItems.length >= maxDocsPerAgency ||
+          boardCollected >= curBoardCap
+        ) {
+          if (remainingDiscoveryBudget() <= 0) {
             budgetExhausted = true;
+          }
+          break;
+        }
+
+        const pageUrl = buildPaginatedBoardUrl(safeBoard, pageNum);
+        let listHtml = '';
+        try {
+          outboundFetches += 1;
+          const resp = await fetchWithTimeout(pageUrl, {
+            redirect: 'follow',
+            headers: { 'User-Agent': CRAWLER_USER_AGENT },
+          });
+          if (!resp.ok) {
+            errors.push(`${agency.id} (${pageUrl}): HTTP ${resp.status}`);
             break;
           }
-          try {
-            outboundFetches += 1;
-            let detailResp = await fetchWithTimeout(post.url, {
-              redirect: 'follow',
-              headers: { 'User-Agent': CRAWLER_USER_AGENT },
-            });
+          listHtml = await resp.text();
+        } catch (err) {
+          errors.push(
+            `${agency.id} (${pageUrl}): ${err instanceof Error ? err.message : String(err)}`
+          );
+          break;
+        }
+
+        let foundOnPage = false;
+        const directLimit = Math.min(
+          curBoardCap - boardCollected,
+          maxDocsPerAgency - agencyItems.length
+        );
+        for (const directItem of extractLinksFromHtml(
+          listHtml,
+          pageUrl,
+          agency.id,
+          boardName,
+          Math.max(directLimit, 5)
+        )) {
+          foundOnPage = true;
+          if (existingSourceUrls.has(directItem.fileUrl)) {
+            earlySkippedUrls.add(directItem.fileUrl);
+            continue;
+          }
+          if (
+            !seenUrls.has(directItem.fileUrl) &&
+            boardCollected < curBoardCap &&
+            agencyItems.length < maxDocsPerAgency &&
+            remainingDiscoveryBudget(1) >= 0
+          ) {
+            seenUrls.add(directItem.fileUrl);
+            agencyItems.push(directItem);
+            boardCollected += 1;
+          }
+        }
+
+        if (agencyItems.length < maxDocsPerAgency && boardCollected < curBoardCap) {
+          const rawPosts = extractPostLinksFromHtml(
+            listHtml,
+            pageUrl,
+            Math.max(curBoardCap * 2, 4)
+          ).filter((post) => !seenPostUrls.has(post.url));
+
+          const scoredPosts = rawPosts.map((post) => ({
+            post,
+            titleScore: scorePostTitleForQuery(post.title, queryTokens),
+          }));
+          const orderedPosts =
+            queryTokens.length > 0
+              ? [...scoredPosts].sort((a, b) => b.titleScore - a.titleScore)
+              : scoredPosts;
+
+          for (const { post, titleScore } of orderedPosts) {
+            seenPostUrls.add(post.url);
+            foundOnPage = true;
             if (
-              (detailResp.status === 400 ||
-                detailResp.status === 502 ||
-                detailResp.status === 503 ||
-                detailResp.status === 504) &&
-              outboundFetches < MAX_OUTBOUND_FETCHES
+              agencyItems.length >= maxDocsPerAgency ||
+              boardCollected >= curBoardCap
             ) {
+              break;
+            }
+            const reserveNextPage =
+              queryTokens.length > 0 && pageNum < maxPages && titleScore === 0
+                ? 1
+                : 0;
+            if (!canFetchInBoard(reserveNextPage)) {
+              if (remainingDiscoveryBudget() <= 0) {
+                budgetExhausted = true;
+              }
+              break;
+            }
+            try {
               outboundFetches += 1;
-              detailResp = await fetchWithTimeout(post.url, {
+              let detailResp = await fetchWithTimeout(post.url, {
                 redirect: 'follow',
                 headers: { 'User-Agent': CRAWLER_USER_AGENT },
               });
-            }
-            if (!detailResp.ok) {
-              errors.push(`${agency.id} 상세(${post.url}): HTTP ${detailResp.status}`);
-              continue;
-            }
-            const detailHtml = await detailResp.text();
-            const postExcerpt = extractPostBodyExcerpt(detailHtml);
-            for (const att of extractAttachmentLinksFromDetailHtml(
-              detailHtml,
-              post.url,
-              agency.id,
-              boardName,
-              post.title,
-              maxDocsPerAgency - agencyItems.length
-            )) {
-              if (!seenUrls.has(att.fileUrl)) {
-                seenUrls.add(att.fileUrl);
-                agencyItems.push(postExcerpt ? { ...att, postExcerpt } : att);
+              if (
+                (detailResp.status === 400 ||
+                  detailResp.status === 502 ||
+                  detailResp.status === 503 ||
+                  detailResp.status === 504) &&
+                canFetchInBoard()
+              ) {
+                outboundFetches += 1;
+                detailResp = await fetchWithTimeout(post.url, {
+                  redirect: 'follow',
+                  headers: { 'User-Agent': CRAWLER_USER_AGENT },
+                });
               }
+              if (!detailResp.ok) {
+                errors.push(`${agency.id} 상세(${post.url}): HTTP ${detailResp.status}`);
+                continue;
+              }
+              const detailHtml = await detailResp.text();
+              const postExcerpt = extractPostBodyExcerpt(detailHtml);
+              const perPostLimit = Math.min(
+                2,
+                curBoardCap - boardCollected,
+                maxDocsPerAgency - agencyItems.length
+              );
+              for (const att of extractAttachmentLinksFromDetailHtml(
+                detailHtml,
+                post.url,
+                agency.id,
+                boardName,
+                post.title,
+                Math.max(1, perPostLimit)
+              )) {
+                if (existingSourceUrls.has(att.fileUrl)) {
+                  earlySkippedUrls.add(att.fileUrl);
+                  continue;
+                }
+                if (
+                  !seenUrls.has(att.fileUrl) &&
+                  boardCollected < curBoardCap &&
+                  agencyItems.length < maxDocsPerAgency &&
+                  remainingDiscoveryBudget(1) >= 0
+                ) {
+                  seenUrls.add(att.fileUrl);
+                  agencyItems.push(postExcerpt ? { ...att, postExcerpt } : att);
+                  boardCollected += 1;
+                }
+              }
+            } catch (err) {
+              errors.push(
+                `${agency.id} 상세(${post.url}): ${err instanceof Error ? err.message : String(err)}`
+              );
             }
-          } catch (err) {
-            errors.push(
-              `${agency.id} 상세(${post.url}): ${err instanceof Error ? err.message : String(err)}`
-            );
           }
         }
+
+        if (!foundOnPage || budgetExhausted) break;
       }
 
       if (budgetExhausted || agencyItems.length >= maxDocsPerAgency) break;
@@ -1348,7 +1535,7 @@ export async function runCrawlPipeline(
   }
 
   let ingested = 0;
-  let skippedDup = 0;
+  let skippedDup = earlySkippedUrls.size;
 
   for (const item of discoveredItems) {
     if (existingSourceUrls.has(item.fileUrl)) {

@@ -1,5 +1,10 @@
 import React from 'react';
-import { escapeRegExp, tokenizeQuery } from '../utils/search';
+import {
+  buildFlexibleKoreanRegexPattern,
+  expandTokenAliases,
+  normalizeKoreanSearchText,
+  tokenizeQuery,
+} from '../utils/koreanText';
 
 interface HighlightTextProps {
   text: string;
@@ -12,15 +17,23 @@ export const HighlightText: React.FC<HighlightTextProps> = ({
   query,
   className,
 }) => {
-  const tokens = tokenizeQuery(query);
-  if (tokens.length === 0 || !text) {
+  const baseTokens = tokenizeQuery(query);
+  if (baseTokens.length === 0 || !text) {
     return <span className={className}>{text}</span>;
   }
+
+  const tokens = Array.from(
+    new Set(
+      baseTokens
+        .flatMap((token) => expandTokenAliases(token))
+        .filter((term) => term.length >= 2)
+    )
+  );
 
   const pattern = tokens
     .slice()
     .sort((a, b) => b.length - a.length)
-    .map(escapeRegExp)
+    .map(buildFlexibleKoreanRegexPattern)
     .join('|');
 
   if (!pattern) {
@@ -33,9 +46,15 @@ export const HighlightText: React.FC<HighlightTextProps> = ({
   return (
     <span className={className}>
       {parts.map((part, index) => {
-        const isMatch = tokens.some(
-          (token) => token.toLowerCase() === part.toLowerCase()
-        );
+        const partLower = part.toLowerCase();
+        const partNorm = normalizeKoreanSearchText(partLower);
+        const isMatch = tokens.some((token) => {
+          const tokenNorm = normalizeKoreanSearchText(token);
+          return (
+            token.toLowerCase() === partLower ||
+            (tokenNorm.length >= 2 && partNorm === tokenNorm)
+          );
+        });
         return isMatch ? (
           <mark key={index} className="search-highlight">
             {part}

@@ -7,7 +7,8 @@ import type {
   LegalBasisCitation,
   ThreeTierRow,
 } from '../types/guideline';
-import { tokenizeQuery } from './search';
+import { normalizeKoreanSearchText, tokenizeQuery } from './koreanText';
+export { normalizeKoreanSearchText };
 
 export interface LawRowMatch {
   bundle: LawBundle;
@@ -39,10 +40,6 @@ export function getRowSearchText(bundle: LawBundle, row: ThreeTierRow): string {
   ]
     .join(' ')
     .toLowerCase();
-}
-
-export function normalizeKoreanSearchText(input: string): string {
-  return input.toLowerCase().replace(/[·ㆍ•・\s]+/g, '');
 }
 
 export function searchLawRows(

@@ -119,18 +119,20 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
   const handleRunLiveCrawlClick = () => {
     if (onRealtimeCrawl) {
       if (crawlScope === 'all_batched') {
-        onRealtimeCrawl({ mode: 'all_18', maxDocsPerAgency: 2 });
+        onRealtimeCrawl({ mode: 'all_18', maxDocsPerAgency: 2, maxPages: 2 });
       } else if (crawlScope === 'sample_4') {
         onRealtimeCrawl({
           mode: 'agencies',
           agencyIds: ['moe', 'seoul', 'busan', 'gyeongnam'],
           maxDocsPerAgency: 2,
+          maxPages: 2,
         });
       } else {
         onRealtimeCrawl({
           mode: 'agencies',
           agencyIds: [crawlScope.replace(/^agency:/, '')],
           maxDocsPerAgency: 3,
+          maxPages: 2,
         });
       }
       return;

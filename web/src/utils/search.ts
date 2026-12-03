@@ -1,81 +1,32 @@
-import { getAgencyById, SOURCE_CHANNEL_LABELS } from '../data/agencies';
+import { AGENCIES, getAgencyById, SOURCE_CHANNEL_LABELS } from '../data/agencies';
 import { COMPARISON_METRIC_LABELS } from '../data/mockGuidelines';
 import { MOCK_LAW_BUNDLES } from '../data/mockLaws';
 import type {
+  Agency,
+  FileFormat,
   GuidelineDocument,
   RagAnswer,
   RagCitation,
   SearchFilters,
 } from '../types/guideline';
+import {
+  buildFlexibleKoreanRegexPattern,
+  escapeRegExp,
+  expandTokenAliases,
+  isAgencyIdentifierToken,
+  normalizeKoreanSearchText,
+  stripKoreanParticle,
+  tokenizeQuery,
+} from './koreanText';
 import { findLegalBasisForQuery } from './law';
 
-const STOP_WORDS = new Set([
-  '및',
-  '또는',
-  '대한',
-  '관련',
-  '대해',
-  '어떻게',
-  '무엇',
-  '얼마',
-  '알려줘',
-  '알려주세요',
-  '되나요',
-  '있나요',
-  '인가요',
-  '합니까',
-  '하는',
-  '경우',
-]);
-
-export function escapeRegExp(input: string): string {
-  return input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-export function stripKoreanParticle(token: string): string {
-  const cleaned = token.replace(/[?!.,'"()[\]{}]+$/g, '').replace(/^[('"[{]+/g, '');
-  if (cleaned.length <= 2) return cleaned;
-
-  const twoCharParticles = ['에서', '으로', '에게', '까지', '부터', '처럼', '보다'];
-  for (const suffix of twoCharParticles) {
-    if (cleaned.endsWith(suffix) && cleaned.length - suffix.length >= 2) {
-      return cleaned.slice(0, -suffix.length);
-    }
-  }
-
-  const oneCharParticles = ['은', '는', '이', '가', '을', '를', '의', '에', '와', '과', '도', '만'];
-  for (const suffix of oneCharParticles) {
-    if (cleaned.endsWith(suffix) && cleaned.length - 1 >= 2) {
-      return cleaned.slice(0, -1);
-    }
-  }
-
-  return cleaned;
-}
-
-export function tokenizeQuery(query: string): string[] {
-  const raw = query
-    .trim()
-    .split(/\s+/)
-    .map((part) => part.replace(/[?!.,]+$/g, '').trim())
-    .filter(Boolean);
-
-  const seen = new Set<string>();
-  const result: string[] = [];
-
-  for (const part of raw) {
-    if (STOP_WORDS.has(part)) continue;
-    const stem = stripKoreanParticle(part);
-    const chosen = stem.length >= 2 ? stem : part;
-    const key = chosen.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      result.push(chosen);
-    }
-  }
-
-  return result;
-}
+export {
+  escapeRegExp,
+  expandTokenAliases,
+  normalizeKoreanSearchText,
+  stripKoreanParticle,
+  tokenizeQuery,
+};
 
 function getDocumentSearchCorpus(doc: GuidelineDocument): {
   title: string;
@@ -117,53 +68,109 @@ function getDocumentSearchCorpus(doc: GuidelineDocument): {
   };
 }
 
+function matchFieldVariant(
+  rawField: string,
+  normField: string,
+  tokenLower: string,
+  tokenNorm: string,
+  aliases: string[]
+): 'verbatim' | 'normalized' | 'alias' | null {
+  if (rawField.includes(tokenLower)) {
+    return 'verbatim';
+  }
+  if (tokenNorm.length >= 2 && normField.includes(tokenNorm)) {
+    return 'normalized';
+  }
+  for (const alias of aliases) {
+    if (alias === tokenLower || alias === tokenNorm) continue;
+    const normAlias = normalizeKoreanSearchText(alias);
+    if (
+      rawField.includes(alias) ||
+      (normAlias.length >= 2 && normField.includes(normAlias))
+    ) {
+      return 'alias';
+    }
+  }
+  return null;
+}
+
 export function scoreDocumentMatch(doc: GuidelineDocument, tokens: string[]): {
   matchedTokens: number;
+  directHits: number;
+  hasNonAgencyTokenHit: boolean;
   score: number;
 } {
   if (tokens.length === 0) {
-    return { matchedTokens: 0, score: 0 };
+    return {
+      matchedTokens: 0,
+      directHits: 0,
+      hasNonAgencyTokenHit: false,
+      score: 0,
+    };
   }
 
   const corpus = getDocumentSearchCorpus(doc);
+  const normCorpus = {
+    title: normalizeKoreanSearchText(corpus.title),
+    agencyText: normalizeKoreanSearchText(corpus.agencyText),
+    tags: normalizeKoreanSearchText(corpus.tags),
+    summary: normalizeKoreanSearchText(corpus.summary),
+    sectionTitles: normalizeKoreanSearchText(corpus.sectionTitles),
+    metricsText: normalizeKoreanSearchText(corpus.metricsText),
+    sectionBodies: normalizeKoreanSearchText(corpus.sectionBodies),
+  };
+
   let matchedTokens = 0;
+  let directHits = 0;
+  let hasNonAgencyTokenHit = false;
   let score = 0;
 
-  for (const rawToken of tokens) {
-    const token = rawToken.toLowerCase();
-    let hit = false;
+  const weightedFields: Array<{
+    key: keyof typeof corpus;
+    weight: number;
+  }> = [
+    { key: 'title', weight: 12 },
+    { key: 'agencyText', weight: 10 },
+    { key: 'tags', weight: 7 },
+    { key: 'summary', weight: 5 },
+    { key: 'sectionTitles', weight: 5 },
+    { key: 'metricsText', weight: 4 },
+    { key: 'sectionBodies', weight: 3 },
+  ];
 
-    if (corpus.title.includes(token)) {
-      score += 12;
+  for (const rawToken of tokens) {
+    const tokenLower = rawToken.toLowerCase();
+    const tokenNorm = normalizeKoreanSearchText(tokenLower);
+    const aliases = expandTokenAliases(tokenLower);
+    const isAgencyTok = isAgencyIdentifierToken(tokenLower, tokenNorm);
+    let hit = false;
+    let tokenDirect = false;
+
+    for (const { key, weight } of weightedFields) {
+      const kind = matchFieldVariant(
+        corpus[key],
+        normCorpus[key],
+        tokenLower,
+        tokenNorm,
+        aliases
+      );
+      if (!kind) continue;
       hit = true;
-    }
-    if (corpus.agencyText.includes(token)) {
-      score += 10;
-      hit = true;
-    }
-    if (corpus.tags.includes(token)) {
-      score += 7;
-      hit = true;
-    }
-    if (corpus.summary.includes(token)) {
-      score += 5;
-      hit = true;
-    }
-    if (corpus.sectionTitles.includes(token)) {
-      score += 5;
-      hit = true;
-    }
-    if (corpus.metricsText.includes(token)) {
-      score += 4;
-      hit = true;
-    }
-    if (corpus.sectionBodies.includes(token)) {
-      score += 3;
-      hit = true;
+      if (kind === 'verbatim') {
+        tokenDirect = true;
+        score += weight + 2;
+      } else if (kind === 'normalized') {
+        tokenDirect = true;
+        score += weight;
+      } else {
+        score += Math.max(2, Math.round(weight * 0.6));
+      }
     }
 
     if (hit) {
       matchedTokens += 1;
+      if (tokenDirect) directHits += 1;
+      if (!isAgencyTok) hasNonAgencyTokenHit = true;
     }
   }
 
@@ -171,20 +178,22 @@ export function scoreDocumentMatch(doc: GuidelineDocument, tokens: string[]): {
     score += 1;
   }
 
-  return { matchedTokens, score };
+  return { matchedTokens, directHits, hasNonAgencyTokenHit, score };
 }
 
-export function filterAndRankGuidelines(
+export interface SearchFilterResult {
+  documents: GuidelineDocument[];
+  usedPartialFallback: boolean;
+}
+
+export function filterAndRankGuidelinesWithMeta(
   docs: GuidelineDocument[],
   filters: SearchFilters
-): GuidelineDocument[] {
+): SearchFilterResult {
   const tokens = tokenizeQuery(filters.query);
 
-  const filtered = docs.filter((doc) => {
+  const preAgencyFiltered = docs.filter((doc) => {
     if (filters.activeOnly && doc.status === 'deprecated') {
-      return false;
-    }
-    if (filters.agencyIds.length > 0 && !filters.agencyIds.includes(doc.agencyId)) {
       return false;
     }
     if (filters.categories.length > 0 && !filters.categories.includes(doc.category)) {
@@ -206,7 +215,11 @@ export function filterAndRankGuidelines(
   });
 
   if (tokens.length === 0) {
-    return [...filtered].sort((a, b) => {
+    const filtered =
+      filters.agencyIds.length > 0
+        ? preAgencyFiltered.filter((doc) => filters.agencyIds.includes(doc.agencyId))
+        : preAgencyFiltered;
+    const sorted = [...filtered].sort((a, b) => {
       if (filters.sortBy === 'agency') {
         return getAgencyById(a.agencyId).name.localeCompare(
           getAgencyById(b.agencyId).name,
@@ -216,6 +229,7 @@ export function filterAndRankGuidelines(
       if (b.year !== a.year) return b.year - a.year;
       return b.effectiveDate.localeCompare(a.effectiveDate);
     });
+    return { documents: sorted, usedPartialFallback: false };
   }
 
   const minRequired =
@@ -223,17 +237,41 @@ export function filterAndRankGuidelines(
       ? tokens.length
       : Math.max(2, Math.ceil(tokens.length * 0.55));
 
-  const scored = filtered
-    .map((doc) => ({
-      doc,
-      ...scoreDocumentMatch(doc, tokens),
-    }))
-    .filter((entry) => entry.matchedTokens >= minRequired);
+  const allScored = preAgencyFiltered.map((doc) => ({
+    doc,
+    ...scoreDocumentMatch(doc, tokens),
+  }));
 
-  return scored
+  const hasAnyNonAgencyQueryToken = tokens.some(
+    (tok) => !isAgencyIdentifierToken(tok.toLowerCase(), normalizeKoreanSearchText(tok))
+  );
+
+  const primary = allScored.filter(
+    (entry) =>
+      entry.matchedTokens >= minRequired &&
+      (!hasAnyNonAgencyQueryToken || entry.hasNonAgencyTokenHit)
+  );
+  const fallbackCandidates =
+    primary.length === 0 && tokens.length >= 2
+      ? allScored.filter(
+          (entry) =>
+            entry.matchedTokens >= 1 &&
+            (hasAnyNonAgencyQueryToken ? entry.hasNonAgencyTokenHit : true)
+        )
+      : [];
+  const globalFallbackUsed = primary.length === 0 && fallbackCandidates.length > 0;
+  const globalSelected = primary.length > 0 ? primary : fallbackCandidates;
+
+  const agencySelected =
+    filters.agencyIds.length > 0
+      ? globalSelected.filter((entry) => filters.agencyIds.includes(entry.doc.agencyId))
+      : globalSelected;
+
+  const sorted = agencySelected
     .sort((a, b) => {
       if (filters.sortBy === 'latest') {
         if (b.matchedTokens !== a.matchedTokens) return b.matchedTokens - a.matchedTokens;
+        if (b.directHits !== a.directHits) return b.directHits - a.directHits;
         if (b.doc.year !== a.doc.year) return b.doc.year - a.doc.year;
         return b.score - a.score;
       }
@@ -246,10 +284,85 @@ export function filterAndRankGuidelines(
         return b.score - a.score;
       }
       if (b.matchedTokens !== a.matchedTokens) return b.matchedTokens - a.matchedTokens;
+      if (b.directHits !== a.directHits) return b.directHits - a.directHits;
       if (b.score !== a.score) return b.score - a.score;
       return b.doc.year - a.doc.year;
     })
     .map((entry) => entry.doc);
+
+  return {
+    documents: sorted,
+    usedPartialFallback: globalFallbackUsed && sorted.length > 0,
+  };
+}
+
+export function filterAndRankGuidelines(
+  docs: GuidelineDocument[],
+  filters: SearchFilters
+): GuidelineDocument[] {
+  return filterAndRankGuidelinesWithMeta(docs, filters).documents;
+}
+
+export interface AgencySearchSummary {
+  agency: Agency;
+  count: number;
+  topDoc: GuidelineDocument | null;
+  formats: FileFormat[];
+}
+
+export interface AgencyOverviewResult {
+  totalMatchedDocs: number;
+  coveredAgencyCount: number;
+  usedPartialFallback: boolean;
+  items: AgencySearchSummary[];
+}
+
+export function summarizeAgenciesForSearch(
+  docs: GuidelineDocument[],
+  filters: SearchFilters
+): AgencyOverviewResult {
+  const { documents: matched, usedPartialFallback } =
+    filterAndRankGuidelinesWithMeta(docs, {
+      ...filters,
+      agencyIds: [],
+    });
+
+  const grouped = new Map<
+    string,
+    { count: number; topDoc: GuidelineDocument | null; formats: Set<FileFormat> }
+  >();
+
+  for (const doc of matched) {
+    const existing = grouped.get(doc.agencyId);
+    if (!existing) {
+      grouped.set(doc.agencyId, {
+        count: 1,
+        topDoc: doc,
+        formats: new Set<FileFormat>([doc.fileFormat]),
+      });
+    } else {
+      existing.count += 1;
+      existing.formats.add(doc.fileFormat);
+    }
+  }
+
+  const items: AgencySearchSummary[] = AGENCIES.map((agency) => {
+    const entry = grouped.get(agency.id);
+    return {
+      agency,
+      count: entry?.count ?? 0,
+      topDoc: entry?.topDoc ?? null,
+      formats: entry ? Array.from(entry.formats) : [],
+    };
+  });
+
+  const coveredAgencyCount = items.filter((item) => item.count > 0).length;
+  return {
+    totalMatchedDocs: matched.length,
+    coveredAgencyCount,
+    usedPartialFallback,
+    items,
+  };
 }
 
 export interface SnippetMatch {
@@ -277,10 +390,22 @@ export function findBestSnippet(
       : '';
     const fullText = `${section.content}${tableStr}`;
     const lower = fullText.toLowerCase();
+    const normLower = normalizeKoreanSearchText(lower);
 
     let hits = 0;
     for (const token of tokens) {
-      if (lower.includes(token.toLowerCase())) hits += 1;
+      const aliases = expandTokenAliases(token);
+      if (
+        aliases.some((alias) => {
+          const normAlias = normalizeKoreanSearchText(alias);
+          return (
+            lower.includes(alias.toLowerCase()) ||
+            (normAlias.length >= 2 && normLower.includes(normAlias))
+          );
+        })
+      ) {
+        hits += 1;
+      }
     }
 
     if (hits > bestHits) {
@@ -294,10 +419,24 @@ export function findBestSnippet(
   if (tokens.length > 0 && bestText.length > 170) {
     const lower = bestText.toLowerCase();
     let firstIdx = -1;
-    for (const token of tokens) {
-      const idx = lower.indexOf(token.toLowerCase());
+    const candidateTerms = tokens.flatMap((t) => expandTokenAliases(t));
+    for (const term of candidateTerms) {
+      const idx = lower.indexOf(term.toLowerCase());
       if (idx !== -1 && (firstIdx === -1 || idx < firstIdx)) {
         firstIdx = idx;
+      }
+    }
+    if (firstIdx === -1) {
+      for (const term of candidateTerms) {
+        const pattern = buildFlexibleKoreanRegexPattern(term);
+        try {
+          const flexIdx = bestText.search(new RegExp(pattern, 'i'));
+          if (flexIdx !== -1 && (firstIdx === -1 || flexIdx < firstIdx)) {
+            firstIdx = flexIdx;
+          }
+        } catch {
+          // Ignore malformed dynamic regex
+        }
       }
     }
     if (firstIdx !== -1) {

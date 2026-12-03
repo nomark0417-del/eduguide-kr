@@ -37,6 +37,56 @@ def test_health_and_guideline_lifecycle_filtering(tmp_path: Path) -> None:
     assert search_resp.status_code == 200
     assert len(search_resp.json()) == 3
 
+    spaced_resp = client.get("/api/guidelines", params={"q": "학폭"})
+    assert spaced_resp.status_code == 200
+    assert any(d["id"] == "daegu-schoolviolence-2026" for d in spaced_resp.json())
+
+    alias_resp = client.get("/api/guidelines", params={"q": "수강료"})
+    assert alias_resp.status_code == 200
+    assert any(d["id"] == "seoul-hagwon-2026" for d in alias_resp.json())
+
+    committee_resp = client.get("/api/guidelines", params={"q": "학운위"})
+    assert committee_resp.status_code == 200
+    assert any(d["id"] == "gyeonggi-committee-2026" for d in committee_resp.json())
+
+    spaced_accounting_resp = client.get("/api/guidelines", params={"q": "학교 회계"})
+    assert spaced_accounting_resp.status_code == 200
+    assert any(d["id"] == "seoul-budget-2026" for d in spaced_accounting_resp.json())
+
+    spaced_violence_resp = client.get("/api/guidelines", params={"q": "학교 폭력"})
+    assert spaced_violence_resp.status_code == 200
+    assert any(d["id"] == "daegu-schoolviolence-2026" for d in spaced_violence_resp.json())
+
+    particle_resp = client.get("/api/guidelines", params={"q": "대구에서 학폭"})
+    assert particle_resp.status_code == 200
+    assert any(d["id"] == "daegu-schoolviolence-2026" for d in particle_resp.json())
+
+    region_resp = client.get("/api/guidelines", params={"q": "수도권"})
+    assert region_resp.status_code == 200
+    assert len(region_resp.json()) >= 1
+
+    latest_resp = client.get(
+        "/api/guidelines", params={"q": "이월금", "sortBy": "latest"}
+    )
+    assert latest_resp.status_code == 200
+    assert len(latest_resp.json()) == 3
+
+    partial_resp = client.get(
+        "/api/guidelines",
+        params={"q": "대구 학폭 없는단어1 없는단어2 없는단어3"},
+    )
+    assert partial_resp.status_code == 200
+    assert any(d["id"] == "daegu-schoolviolence-2026" for d in partial_resp.json())
+
+    for q in (
+        "서울 존재하지않는키워드",
+        "경기도 존재하지않는키워드",
+        "서울 교육청 존재하지않는키워드",
+    ):
+        agency_only_resp = client.get("/api/guidelines", params={"q": q})
+        assert agency_only_resp.status_code == 200
+        assert agency_only_resp.json() == []
+
 
 def test_signed_url_and_download_endpoint(tmp_path: Path) -> None:
     client = _make_client(tmp_path)

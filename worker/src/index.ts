@@ -481,9 +481,12 @@ async function handleApiRequest(
       return jsonResponse({ detail: '허용되지 않은 요청 출처(Origin)입니다.' }, 403);
     }
 
-    const body = (await request.json().catch(() => ({}))) as {
+    const parsedJson = await request.json().catch(() => null);
+    const body = (parsedJson && typeof parsedJson === 'object' ? parsedJson : {}) as {
       agencyIds?: unknown;
       maxDocsPerAgency?: unknown;
+      maxPages?: unknown;
+      query?: unknown;
     };
 
     const validIds = new Set(AGENCIES_WITH_BOARDS.map((a) => a.id));
@@ -502,9 +505,14 @@ async function handleApiRequest(
       : ['moe', 'seoul', 'busan']
     ).slice(0, REALTIME_MAX_AGENCIES);
     const maxDocsPerAgency = Math.min(
-      3,
-      Math.max(1, Number(body.maxDocsPerAgency) || 2)
+      4,
+      Math.max(1, Math.floor(Number(body.maxDocsPerAgency) || 3))
     );
+    const maxPages = Math.min(2, Math.max(1, Math.floor(Number(body.maxPages) || 2)));
+    const query =
+      typeof body.query === 'string' && body.query.trim()
+        ? body.query.trim().slice(0, 80)
+        : undefined;
 
     const nowMs = Date.now();
     const runnableIds: string[] = [];
@@ -544,6 +552,8 @@ async function handleApiRequest(
       dryRun: false,
       agencyIds: runnableIds,
       maxDocsPerAgency,
+      maxPages,
+      ...(query ? { query } : {}),
       includeOpenGoKr: false,
     });
     return jsonResponse({

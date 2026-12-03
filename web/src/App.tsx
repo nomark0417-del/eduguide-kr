@@ -7,6 +7,7 @@ import {
   SearchX,
   X,
 } from 'lucide-react';
+import { AgencyOverviewMatrix } from './components/AgencyOverviewMatrix';
 import { CollectedFilesView } from './components/CollectedFilesView';
 import { CompareTray } from './components/CompareTray';
 import { CompareView } from './components/CompareView';
@@ -42,6 +43,7 @@ import {
   buildSignedTxtContent,
   filterAndRankGuidelines,
   generateRagAnswer,
+  summarizeAgenciesForSearch,
   triggerBrowserDownload,
 } from './utils/search';
 
@@ -383,6 +385,33 @@ export function App() {
     filters.sourceChannels.length +
     (filters.activeOnly ? 0 : 1);
 
+  const agencyOverview = useMemo(
+    () => summarizeAgenciesForSearch(allDocs, filters),
+    [allDocs, filters]
+  );
+
+  const agencyMatchCounts = useMemo(
+    () =>
+      Object.fromEntries(
+        agencyOverview.items.map((item) => [item.agency.id, item.count])
+      ),
+    [agencyOverview]
+  );
+
+  const usedPartialFallback =
+    filters.query.trim().length > 0 &&
+    filteredDocs.length > 0 &&
+    agencyOverview.usedPartialFallback;
+
+  const handleToggleAgencyFilter = useCallback((agencyId: string) => {
+    setFilters((prev) => ({
+      ...prev,
+      agencyIds: prev.agencyIds.includes(agencyId)
+        ? prev.agencyIds.filter((id) => id !== agencyId)
+        : [...prev.agencyIds, agencyId],
+    }));
+  }, []);
+
   const handleToggleCompare = (docId: string) => {
     setCompareIds((prev) => {
       if (prev.includes(docId)) {
@@ -645,7 +674,9 @@ export function App() {
         try {
           const res = await guidelineService.triggerRealtimeCrawl({
             agencyIds: slice,
-            maxDocsPerAgency: options.maxDocsPerAgency ?? 2,
+            maxDocsPerAgency: options.maxDocsPerAgency ?? 3,
+            maxPages: options.maxPages ?? 2,
+            ...(options.query?.trim() ? { query: options.query.trim() } : {}),
           });
           if (!res) {
             setToastMessage('로컬 목업 모드에서는 실시간 수집을 실행할 수 없습니다.');
@@ -716,7 +747,9 @@ export function App() {
       void handleRealtimeCrawl({
         mode: 'agencies',
         agencyIds: filters.agencyIds,
-        maxDocsPerAgency: 3,
+        maxDocsPerAgency: 4,
+        maxPages: 2,
+        ...(filters.query.trim() ? { query: filters.query.trim() } : {}),
       });
       return;
     }
@@ -764,6 +797,7 @@ export function App() {
             <FilterSidebar
               filters={filters}
               allDocs={allDocs}
+              agencyMatchCounts={agencyMatchCounts}
               onChange={setFilters}
               onReset={resetAllFilters}
               mobileOpen={mobileFiltersOpen}
@@ -818,9 +852,14 @@ export function App() {
                     {filteredDocs.length}
                   </span>
                   건
-                {filters.activeOnly && (
+                  {filters.activeOnly && (
                     <span className="ml-2 text-xs font-normal text-slate-500">
                       (폐지·구버전 자동 제외됨)
+                    </span>
+                  )}
+                  {usedPartialFallback && (
+                    <span className="ml-2 inline-flex items-center rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-800">
+                      일부 키워드 일치 결과 포함
                     </span>
                   )}
                   {isSearching && (
@@ -895,6 +934,17 @@ export function App() {
                   </div>
                 )}
               </div>
+
+              <AgencyOverviewMatrix
+                overview={agencyOverview}
+                query={filters.query}
+                selectedAgencyIds={filters.agencyIds}
+                onToggleAgency={handleToggleAgencyFilter}
+                onClearAgencies={() =>
+                  setFilters((prev) => ({ ...prev, agencyIds: [] }))
+                }
+                onOpenPreview={(docId) => handleOpenPreview(docId)}
+              />
 
               <PortalDirectoryCard
                 totalIndexedCount={allDocs.length}
@@ -1031,6 +1081,7 @@ export function App() {
         totalDocsCount={allDocs.length}
         batchSummary={batchSummary}
         selectedFilterAgencyIds={filters.agencyIds}
+        currentQuery={filters.query}
         isCrawling={isCrawling}
         crawlProgress={crawlProgress}
         crawlPercent={crawlPercent}
