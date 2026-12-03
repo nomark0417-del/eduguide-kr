@@ -30,6 +30,7 @@ import {
   setCooldownUntil,
   upsertGuideline,
   upsertOrdinances,
+  WORKER_EDGE_RESTRICTED_PREFIX,
 } from './repository';
 import { assertPublicUrl, SecurityPolicyError, sha256HexShort } from './security';
 
@@ -2088,6 +2089,43 @@ export const ALL_KNOWN_BOARDS: Array<{
 
 const AUTO_WATCH_DISPATCH_COOLDOWN_KEY = 'auto_watch_dispatch_cooldown';
 const DEFAULT_WATCH_DISPATCH_COOLDOWN_MS = 25 * 60_000;
+const PYTHON_FRESH_COVERAGE_WINDOW_MS = 12 * 3600_000;
+const WATCH_TIMEOUT_MS = 10_000;
+const WATCH_BATCH_CONCURRENCY = 4;
+const WATCH_BROWSER_HEADERS = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+  'Accept-Language': 'ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7',
+} as const;
+
+function classifyWatchNetworkException(err: unknown): {
+  errorMessage: string;
+  edgeRestricted: boolean;
+} {
+  const name = err instanceof Error ? err.name : '';
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  if (
+    name === 'AbortError' ||
+    /abort|timeout|timed out|ssl|certificate|tls|handshake/i.test(rawMsg)
+  ) {
+    return {
+      edgeRestricted: true,
+      errorMessage: `${WORKER_EDGE_RESTRICTED_PREFIX}Worker 엣지 응답 지연/차단 (10초 초과 · Python 전용 보완)`,
+    };
+  }
+  return {
+    edgeRestricted: false,
+    errorMessage: rawMsg,
+  };
+}
+
+function needsPythonDelegation(lastOkAt: string | null, nowMs: number): boolean {
+  if (!lastOkAt) return true;
+  const parsed = Date.parse(lastOkAt);
+  if (!Number.isFinite(parsed)) return true;
+  return nowMs - parsed > PYTHON_FRESH_COVERAGE_WINDOW_MS;
+}
 
 export async function runLightweightBoardWatch(
   db: D1Database,
@@ -2118,15 +2156,19 @@ export async function runLightweightBoardWatch(
     options.agencyIds
   );
   const { existingSourceUrls } = await loadCrawlDedupIndex(db);
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
   const reports: BoardHealthReportItem[] = [];
   const changedAgencySet = new Set<string>();
+  const edgeRestrictedAgencySet = new Set<string>();
+  const edgeRestrictedNeedsPythonSet = new Set<string>();
 
   const checkSingleBoard = async (board: {
     agencyId: string;
     boardUrl: string;
     boardName: string;
     prevTopPostUrl: string | null;
+    lastOkAt: string | null;
   }): Promise<void> => {
     let safeBoard: string;
     try {
@@ -2146,9 +2188,24 @@ export async function runLightweightBoardWatch(
     try {
       const resp = await fetchWithTimeout(
         safeBoard,
-        { headers: { 'User-Agent': CRAWLER_USER_AGENT } },
-        6500
+        { headers: WATCH_BROWSER_HEADERS },
+        WATCH_TIMEOUT_MS
       );
+      if (resp.status === 526) {
+        edgeRestrictedAgencySet.add(board.agencyId);
+        if (needsPythonDelegation(board.lastOkAt, nowMs)) {
+          edgeRestrictedNeedsPythonSet.add(board.agencyId);
+        }
+        reports.push({
+          boardUrl: board.boardUrl,
+          agencyId: board.agencyId,
+          boardName: board.boardName,
+          itemCount: 0,
+          errorMessage: `${WORKER_EDGE_RESTRICTED_PREFIX}HTTP 526 (기관 TLS 중간인증서 미송출 · Python 전용 수집)`,
+          checkedAt: nowIso,
+        });
+        return;
+      }
       if (!resp.ok) {
         reports.push({
           boardUrl: board.boardUrl,
@@ -2198,29 +2255,42 @@ export async function runLightweightBoardWatch(
         checkedAt: nowIso,
       });
     } catch (err) {
+      const classified = classifyWatchNetworkException(err);
+      if (classified.edgeRestricted) {
+        edgeRestrictedAgencySet.add(board.agencyId);
+        if (needsPythonDelegation(board.lastOkAt, nowMs)) {
+          edgeRestrictedNeedsPythonSet.add(board.agencyId);
+        }
+      }
       reports.push({
         boardUrl: board.boardUrl,
         agencyId: board.agencyId,
         boardName: board.boardName,
         itemCount: 0,
-        errorMessage: err instanceof Error ? err.message : String(err),
+        errorMessage: classified.errorMessage,
         checkedAt: nowIso,
       });
     }
   };
 
-  for (let i = 0; i < selectedBoards.length; i += 6) {
-    await Promise.allSettled(selectedBoards.slice(i, i + 6).map(checkSingleBoard));
+  for (let i = 0; i < selectedBoards.length; i += WATCH_BATCH_CONCURRENCY) {
+    await Promise.allSettled(
+      selectedBoards.slice(i, i + WATCH_BATCH_CONCURRENCY).map(checkSingleBoard)
+    );
   }
 
   await recordBoardHealthBatch(db, reports);
 
   const changedAgencies = Array.from(changedAgencySet);
+  const edgeRestrictedAgencies = Array.from(edgeRestrictedAgencySet);
+  const dispatchTargetAgencies = Array.from(
+    new Set([...changedAgencies, ...edgeRestrictedNeedsPythonSet])
+  );
   let dispatched = false;
   let dispatchReason = 'no_changes';
   let actionsUrl: string | undefined;
 
-  if (changedAgencies.length > 0) {
+  if (dispatchTargetAgencies.length > 0) {
     if (!triggerDispatch) {
       dispatchReason = 'trigger_disabled';
     } else if (!env.GITHUB_DISPATCH_TOKEN?.trim()) {
@@ -2233,7 +2303,9 @@ export async function runLightweightBoardWatch(
       if (remainingCooldown > 0) {
         dispatchReason = 'cooldown_active';
       } else if (options.onTriggerDispatch) {
-        const outcome = await options.onTriggerDispatch(changedAgencies.join(','));
+        const outcome = await options.onTriggerDispatch(
+          dispatchTargetAgencies.join(',')
+        );
         dispatched = outcome.dispatched;
         actionsUrl = outcome.actionsUrl;
         dispatchReason = outcome.dispatched
@@ -2244,7 +2316,7 @@ export async function runLightweightBoardWatch(
             db,
             AUTO_WATCH_DISPATCH_COOLDOWN_KEY,
             Date.now() + cooldownMs,
-            { changedAgencies }
+            { dispatchTargetAgencies }
           );
         }
       } else {
@@ -2258,10 +2330,12 @@ export async function runLightweightBoardWatch(
     ok: true,
     checkedBoards: reports.length,
     changedAgencies,
+    edgeRestrictedAgencies,
     dispatched,
     dispatchReason,
     errorBoards: healthSummary.errorBoards,
     warningZeroBoards: healthSummary.warningZeroBoards,
+    workerRestrictedBoards: healthSummary.workerRestrictedBoards,
     ...(actionsUrl ? { actionsUrl } : {}),
   };
 }

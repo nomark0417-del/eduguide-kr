@@ -139,19 +139,30 @@ function createMemoryD1(): D1Database {
       ];
       const existing = boardHealth.get(board_url);
       const hasErr = last_error !== null;
+      const isEdgeRestricted =
+        typeof last_error === 'string' &&
+        last_error.startsWith('[worker_edge_restricted] ');
       boardHealth.set(board_url, {
         board_url,
         agency_id,
         board_name,
         last_checked_at,
         last_ok_at: !hasErr ? last_checked_at : (existing?.last_ok_at ?? null),
-        last_item_count,
+        last_item_count: isEdgeRestricted
+          ? (existing?.last_item_count ?? 0)
+          : last_item_count,
         last_error,
-        consecutive_failures: hasErr ? (existing?.consecutive_failures ?? 0) + 1 : 0,
+        consecutive_failures: !hasErr
+          ? 0
+          : isEdgeRestricted
+            ? (existing?.consecutive_failures ?? 0)
+            : (existing?.consecutive_failures ?? 0) + 1,
         consecutive_zero_items:
           !hasErr && last_item_count === 0
             ? (existing?.consecutive_zero_items ?? 0) + 1
-            : 0,
+            : isEdgeRestricted
+              ? (existing?.consecutive_zero_items ?? 0)
+              : 0,
         last_top_post_url: last_top_post_url ?? existing?.last_top_post_url ?? null,
         updated_at,
       });
@@ -2428,6 +2439,158 @@ describe('Board health telemetry and lightweight hourly watch', () => {
       );
       const summary = (await summaryResp.json()) as { healthyBoards: number };
       expect(summary.healthyBoards).toBe(36);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('classifies HTTP 526 and edge aborts as worker_restricted, sends browser headers, delegates stale edge-restricted agencies to Python, and restores healthy on Python report', async () => {
+    const env = makeTestEnv({
+      GITHUB_DISPATCH_TOKEN: 'ghp_watch_secret_token',
+    } as Partial<WorkerEnv>);
+
+    const gangwonBoard = AGENCIES_WITH_BOARDS.find((a) => a.id === 'gangwon')!.boardUrls[0];
+    const jeonnamBoard = AGENCIES_WITH_BOARDS.find((a) => a.id === 'jeonnam')!.boardUrls[0];
+    const moeBoard = AGENCIES_WITH_BOARDS.find((a) => a.id === 'moe')!.boardUrls[0];
+
+    // Seed all other 209 boards as recent, leave gangwon & jeonnam oldest with NO lastOkAt (or stale)
+    const seedReports = AGENCIES_WITH_BOARDS.flatMap((ag) =>
+      ag.boardUrls
+        .filter((u) => u !== gangwonBoard && u !== jeonnamBoard)
+        .map((url) => ({
+          boardUrl: url,
+          agencyId: ag.id,
+          boardName: BOARD_LABELS[url] ?? ag.name,
+          itemCount: 3,
+          topPostUrl: `${url}#top-1`,
+          checkedAt: '2026-12-04T08:00:00.000Z',
+        }))
+    );
+
+    await worker.fetch(
+      new Request('https://worker.test/api/admin/board-health/report', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Crawl-Token': 'crawl-secret-ok',
+        },
+        body: JSON.stringify({ reports: seedReports }),
+      }),
+      env,
+      dummyCtx
+    );
+
+    const dispatchedAgencies: string[] = [];
+    let capturedUserAgent = '';
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const reqUrl = String(input);
+      if (reqUrl.includes('/dispatches')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+          inputs?: { agencies?: string };
+        };
+        dispatchedAgencies.push(parsed.inputs?.agencies ?? '');
+        return new Response(null, { status: 204 });
+      }
+      if (reqUrl.includes('/runs')) {
+        return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
+      }
+      capturedUserAgent = new Headers(init?.headers).get('User-Agent') ?? '';
+      if (reqUrl === gangwonBoard) {
+        return new Response('SSL handshake failed', { status: 526 });
+      }
+      if (reqUrl === jeonnamBoard) {
+        const abortErr = new Error('The operation was aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+      return new Response('<html><body>ok</body></html>', { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const watchResp = await worker.fetch(
+        new Request('https://worker.test/api/admin/board-watch/run', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Crawl-Token': 'crawl-secret-ok',
+          },
+          body: JSON.stringify({ maxBoards: 2, triggerDispatch: true }),
+        }),
+        env,
+        dummyCtx
+      );
+      expect(watchResp.status).toBe(200);
+      const watchJson = (await watchResp.json()) as {
+        checkedBoards: number;
+        edgeRestrictedAgencies?: string[];
+        dispatched: boolean;
+        errorBoards: number;
+        workerRestrictedBoards: number;
+      };
+      expect(watchJson.checkedBoards).toBe(2);
+      expect(watchJson.errorBoards).toBe(0);
+      expect(watchJson.workerRestrictedBoards).toBe(2);
+      expect(watchJson.edgeRestrictedAgencies?.sort()).toEqual(['gangwon', 'jeonnam']);
+      expect(watchJson.dispatched).toBe(true);
+      expect(dispatchedAgencies[0].split(',').sort()).toEqual(['gangwon', 'jeonnam']);
+      expect(capturedUserAgent).toContain('Chrome/');
+
+      const healthResp = await worker.fetch(
+        new Request('https://worker.test/api/board-health?onlyIssues=1'),
+        env,
+        dummyCtx
+      );
+      const healthJson = (await healthResp.json()) as {
+        errorBoards: number;
+        workerRestrictedBoards: number;
+        items: Array<{ boardUrl: string; status: string; consecutiveFailures: number }>;
+      };
+      expect(healthJson.errorBoards).toBe(0);
+      expect(healthJson.workerRestrictedBoards).toBe(2);
+      expect(healthJson.items.every((i) => i.status === 'worker_restricted')).toBe(true);
+      expect(healthJson.items.every((i) => i.consecutiveFailures === 0)).toBe(true);
+
+      // Python bulk_sync_d1 reports gangwonBoard as healthy -> status flips back to healthy
+      const pythonReportResp = await worker.fetch(
+        new Request('https://worker.test/api/admin/board-health/report', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Crawl-Token': 'crawl-secret-ok',
+          },
+          body: JSON.stringify({
+            reports: [
+              {
+                boardUrl: gangwonBoard,
+                agencyId: 'gangwon',
+                boardName: BOARD_LABELS[gangwonBoard] ?? '강원',
+                itemCount: 5,
+                errorMessage: null,
+              },
+              {
+                boardUrl: moeBoard,
+                agencyId: 'moe',
+                boardName: BOARD_LABELS[moeBoard] ?? '교육부',
+                itemCount: 5,
+                errorMessage: null,
+              },
+            ],
+          }),
+        }),
+        env,
+        dummyCtx
+      );
+      expect(pythonReportResp.status).toBe(200);
+
+      const postPythonHealth = (await (
+        await worker.fetch(new Request('https://worker.test/api/board-health?onlyIssues=1'), env, dummyCtx)
+      ).json()) as {
+        workerRestrictedBoards: number;
+        items: Array<{ boardUrl: string }>;
+      };
+      expect(postPythonHealth.workerRestrictedBoards).toBe(1);
+      expect(postPythonHealth.items.some((i) => i.boardUrl === gangwonBoard)).toBe(false);
     } finally {
       globalThis.fetch = originalFetch;
     }

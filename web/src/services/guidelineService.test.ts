@@ -347,7 +347,8 @@ describe('ApiGuidelineService', () => {
             healthyBoards: 200,
             warningZeroBoards: 2,
             errorBoards: 1,
-            neverCheckedBoards: 8,
+            workerRestrictedBoards: 3,
+            neverCheckedBoards: 5,
             items: [],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -359,10 +360,12 @@ describe('ApiGuidelineService', () => {
             ok: true,
             checkedBoards: 36,
             changedAgencies: ['seoul'],
+            edgeRestrictedAgencies: ['gangwon'],
             dispatched: true,
             dispatchReason: 'dispatched',
             errorBoards: 0,
             warningZeroBoards: 0,
+            workerRestrictedBoards: 1,
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );

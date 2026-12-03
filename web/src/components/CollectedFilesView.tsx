@@ -743,9 +743,52 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
                   >
                     접속·파싱 오류 {boardHealth.errorBoards}개
                   </span>
+                  <span
+                    className={`rounded-full px-2.5 py-1 font-semibold ${
+                      boardHealth.workerRestrictedBoards > 0
+                        ? 'bg-sky-100 text-sky-800'
+                        : 'bg-slate-100 text-slate-500'
+                    }`}
+                  >
+                    Python 전용(TLS·엣지 제한) {boardHealth.workerRestrictedBoards}개
+                  </span>
                   <span className="rounded-full bg-slate-100 px-2.5 py-1 font-medium text-slate-600">
                     미점검 {boardHealth.neverCheckedBoards}개
                   </span>
+                  {onDispatchBulkCrawl &&
+                    (boardHealth.workerRestrictedBoards > 0 || boardHealth.errorBoards > 0) && (() => {
+                      const targetAgencies = Array.from(
+                        new Set(
+                          boardHealth.items
+                            .filter(
+                              (b) => b.status === 'worker_restricted' || b.status === 'error'
+                            )
+                            .map((b) => b.agencyId)
+                        )
+                      );
+                      if (targetAgencies.length === 0) return null;
+                      return (
+                        <button
+                          type="button"
+                          disabled={connectionMode !== 'api_live' || isDispatchingBulkCrawl}
+                          onClick={() => {
+                            const token = requireAdminToken('Python 전용/오류 기관 수집 실행');
+                            if (!token) return;
+                            onDispatchBulkCrawl(
+                              {
+                                agencies: targetAgencies.join(','),
+                                maxPages: 5,
+                                maxDocsPerAgency: 60,
+                              },
+                              token
+                            );
+                          }}
+                          className="rounded-xl bg-sky-700 px-2.5 py-1 font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
+                        >
+                          제한·오류 {targetAgencies.length}개 기관만 Python 수집
+                        </button>
+                      );
+                    })()}
                   {boardHealth.items.length > 0 && (
                     <button
                       type="button"
@@ -770,7 +813,12 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
                 const displayBoards = showAllHealthBoards
                   ? boardHealth.items.slice(0, 30)
                   : boardHealth.items
-                      .filter((b) => b.status === 'error' || b.status === 'warning_zero')
+                      .filter(
+                        (b) =>
+                          b.status === 'error' ||
+                          b.status === 'warning_zero' ||
+                          b.status === 'worker_restricted'
+                      )
                       .slice(0, 12);
                 if (displayBoards.length === 0) return null;
                 return (
@@ -778,6 +826,9 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
                     {displayBoards.map((board) => {
                       const agency = getAgencyById(board.agencyId);
                       const isSafeHttp = /^https?:\/\//i.test(board.boardUrl);
+                      const cleanErrText = board.lastError
+                        ? board.lastError.replace(/^\[worker_edge_restricted\]\s*/, '')
+                        : null;
                       return (
                         <div
                           key={board.boardUrl}
@@ -793,6 +844,10 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
                               <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
                                 연속 0건 {board.consecutiveZeroItems}회
                               </span>
+                            ) : board.status === 'worker_restricted' ? (
+                              <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-semibold text-sky-800">
+                                Python 전용 (TLS·엣지)
+                              </span>
                             ) : board.status === 'healthy' ? (
                               <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
                                 정상 ({board.lastItemCount}건)
@@ -805,9 +860,15 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
                             <span className="font-semibold text-slate-800">
                               [{agency.shortName}] {board.boardName}
                             </span>
-                            {board.lastError && (
-                              <span className="truncate max-w-xs text-rose-700">
-                                {board.lastError}
+                            {cleanErrText && (
+                              <span
+                                className={`truncate max-w-md ${
+                                  board.status === 'worker_restricted'
+                                    ? 'text-sky-800'
+                                    : 'text-rose-700'
+                                }`}
+                              >
+                                {cleanErrText}
                               </span>
                             )}
                           </div>

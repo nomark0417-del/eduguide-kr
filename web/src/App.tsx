@@ -588,9 +588,8 @@ export function App() {
           return;
         }
 
-        const summaryMsg = `18개 기관 분할 수집 완료 (${batches.length}배치) · 발견 ${totalDiscovered}건 · 신규 적재 ${totalIngested}건 · 중복 제외 ${totalSkipped}건${
-          totalErrors > 0 ? ` · 오류/지연 ${totalErrors}건` : ''
-        }`;
+        const summaryMsg = `18개 기관 분할 수집 완료 (${batches.length}배치) · 발견 ${totalDiscovered}건 · 신규 적재 ${totalIngested}건 · 중복 제외 ${totalSkipped}건${totalErrors > 0 ? ` · 오류/지연 ${totalErrors}건` : ''
+          }`;
         setLastCrawlSummary(summaryMsg);
         setToastMessage(summaryMsg);
         return;
@@ -718,10 +717,9 @@ export function App() {
             setNewlyIngestedDocs([...collected]);
           }
           pushLog(
-            `배치 ${idx + 1} (${names}): 발견 ${res.documentsDiscovered}건 · 신규 ${res.documentsIngested}건 · 기존 ${res.documentsSkippedDuplicate}건${
-              res.cooldownSkippedAgencies?.length
-                ? ` · 대기 중 기관 ${res.cooldownSkippedAgencies.length}곳 제외`
-                : ''
+            `배치 ${idx + 1} (${names}): 발견 ${res.documentsDiscovered}건 · 신규 ${res.documentsIngested}건 · 기존 ${res.documentsSkippedDuplicate}건${res.cooldownSkippedAgencies?.length
+              ? ` · 대기 중 기관 ${res.cooldownSkippedAgencies.length}곳 제외`
+              : ''
             }`
           );
           if (res.documentsIngested > 0) {
@@ -933,14 +931,18 @@ export function App() {
       }
       const changedText =
         res.changedAgencies.length > 0
-          ? `신규 글 감지 기관: ${res.changedAgencies.join(', ')}`
-          : '신규 변경 기관 없음';
+          ? `신규 글 감지: ${res.changedAgencies.join(', ')}`
+          : '신규 변경 없음';
+      const edgeText =
+        res.edgeRestrictedAgencies && res.edgeRestrictedAgencies.length > 0
+          ? ` · Python 전용 위임 대상: ${res.edgeRestrictedAgencies.join(', ')}`
+          : '';
       const dispatchText = res.dispatched
         ? ' · Python 본문 수집 자동 트리거 완료'
         : res.dispatchReason === 'cooldown_active'
           ? ' · 자동 트리거 쿨다운 대기 중'
           : '';
-      const msg = `${res.checkedBoards}개 게시판 점검 완료 (${changedText}${dispatchText})`;
+      const msg = `${res.checkedBoards}개 게시판 점검 완료 (${changedText}${edgeText}${dispatchText})`;
       setBoardWatchMessage(msg);
       setToastMessage(msg);
       const updatedHealth = await guidelineService.getBoardHealth().catch(() => null);

@@ -491,6 +491,12 @@ interface RawBoardHealthRow {
   last_top_post_url: string | null;
 }
 
+export const WORKER_EDGE_RESTRICTED_PREFIX = '[worker_edge_restricted] ';
+
+export function isWorkerEdgeRestrictedError(errMsg: string | null | undefined): boolean {
+  return typeof errMsg === 'string' && errMsg.startsWith(WORKER_EDGE_RESTRICTED_PREFIX);
+}
+
 export async function recordBoardHealthBatch(
   db: D1Database,
   reports: BoardHealthReportItem[]
@@ -502,6 +508,7 @@ export async function recordBoardHealthBatch(
   for (const item of reports) {
     const checkedAt = item.checkedAt?.trim() || nowIso;
     const errText = item.errorMessage?.trim() ? item.errorMessage.trim().slice(0, 400) : null;
+    const isEdgeRestricted = isWorkerEdgeRestrictedError(errText);
     const itemCount = Math.max(0, Math.trunc(Number(item.itemCount) || 0));
     const topUrl = item.topPostUrl?.trim() || null;
 
@@ -516,10 +523,18 @@ export async function recordBoardHealthBatch(
              board_name = excluded.board_name,
              last_checked_at = excluded.last_checked_at,
              last_ok_at = CASE WHEN excluded.last_error IS NULL THEN excluded.last_checked_at ELSE board_health.last_ok_at END,
-             last_item_count = excluded.last_item_count,
+             last_item_count = CASE WHEN excluded.last_error LIKE '[worker_edge_restricted] %' THEN board_health.last_item_count ELSE excluded.last_item_count END,
              last_error = excluded.last_error,
-             consecutive_failures = CASE WHEN excluded.last_error IS NOT NULL THEN board_health.consecutive_failures + 1 ELSE 0 END,
-             consecutive_zero_items = CASE WHEN excluded.last_error IS NULL AND excluded.last_item_count = 0 THEN board_health.consecutive_zero_items + 1 ELSE 0 END,
+             consecutive_failures = CASE
+               WHEN excluded.last_error IS NULL THEN 0
+               WHEN excluded.last_error LIKE '[worker_edge_restricted] %' THEN board_health.consecutive_failures
+               ELSE board_health.consecutive_failures + 1
+             END,
+             consecutive_zero_items = CASE
+               WHEN excluded.last_error IS NULL AND excluded.last_item_count = 0 THEN board_health.consecutive_zero_items + 1
+               WHEN excluded.last_error LIKE '[worker_edge_restricted] %' THEN board_health.consecutive_zero_items
+               ELSE 0
+             END,
              last_top_post_url = COALESCE(excluded.last_top_post_url, board_health.last_top_post_url),
              updated_at = excluded.updated_at`
         )
@@ -531,7 +546,7 @@ export async function recordBoardHealthBatch(
           errText ? null : checkedAt,
           itemCount,
           errText,
-          errText ? 1 : 0,
+          errText && !isEdgeRestricted ? 1 : 0,
           errText === null && itemCount === 0 ? 1 : 0,
           topUrl,
           nowIso
@@ -570,6 +585,7 @@ export async function loadBoardHealthMap(
 
 function classifyBoardHealthStatus(row: RawBoardHealthRow | undefined): BoardHealthStatus {
   if (!row || !row.last_checked_at) return 'never_checked';
+  if (isWorkerEdgeRestrictedError(row.last_error)) return 'worker_restricted';
   if (row.last_error !== null || Number(row.consecutive_failures) >= 1) return 'error';
   if (Number(row.consecutive_zero_items) >= 3) return 'warning_zero';
   return 'healthy';
@@ -578,8 +594,9 @@ function classifyBoardHealthStatus(row: RawBoardHealthRow | undefined): BoardHea
 const STATUS_SEVERITY_RANK: Record<BoardHealthStatus, number> = {
   error: 0,
   warning_zero: 1,
-  never_checked: 2,
-  healthy: 3,
+  worker_restricted: 2,
+  never_checked: 3,
+  healthy: 4,
 };
 
 export async function getBoardHealthSummary(
@@ -595,6 +612,7 @@ export async function getBoardHealthSummary(
   let healthyBoards = 0;
   let warningZeroBoards = 0;
   let errorBoards = 0;
+  let workerRestrictedBoards = 0;
   let neverCheckedBoards = 0;
   const entries: BoardHealthEntry[] = [];
 
@@ -604,9 +622,15 @@ export async function getBoardHealthSummary(
     if (status === 'healthy') healthyBoards += 1;
     else if (status === 'warning_zero') warningZeroBoards += 1;
     else if (status === 'error') errorBoards += 1;
+    else if (status === 'worker_restricted') workerRestrictedBoards += 1;
     else neverCheckedBoards += 1;
 
-    if (options.onlyIssues && status !== 'error' && status !== 'warning_zero') {
+    if (
+      options.onlyIssues &&
+      status !== 'error' &&
+      status !== 'warning_zero' &&
+      status !== 'worker_restricted'
+    ) {
       continue;
     }
 
@@ -638,6 +662,7 @@ export async function getBoardHealthSummary(
     healthyBoards,
     warningZeroBoards,
     errorBoards,
+    workerRestrictedBoards,
     neverCheckedBoards,
     items: entries,
   };
@@ -648,7 +673,15 @@ export async function selectStaleBoardsForWatch(
   allKnownBoards: Array<{ agencyId: string; boardUrl: string; boardName: string }>,
   limit: number,
   agencyIds?: string[]
-): Promise<Array<{ agencyId: string; boardUrl: string; boardName: string; prevTopPostUrl: string | null }>> {
+): Promise<
+  Array<{
+    agencyId: string;
+    boardUrl: string;
+    boardName: string;
+    prevTopPostUrl: string | null;
+    lastOkAt: string | null;
+  }>
+> {
   const rowMap = await loadBoardHealthMap(db);
   const targetSet = agencyIds && agencyIds.length > 0 ? new Set(agencyIds) : null;
 
@@ -680,15 +713,17 @@ export async function selectStaleBoardsForWatch(
         boardName: board.boardName,
         lastCheckedAt: row?.last_checked_at ?? '',
         prevTopPostUrl: row?.last_top_post_url ?? null,
+        lastOkAt: row?.last_ok_at ?? null,
         rrIdx: board.rrIdx,
       };
     })
     .sort((a, b) => a.lastCheckedAt.localeCompare(b.lastCheckedAt) || a.rrIdx - b.rrIdx)
     .slice(0, Math.max(0, limit))
-    .map(({ agencyId, boardUrl, boardName, prevTopPostUrl }) => ({
+    .map(({ agencyId, boardUrl, boardName, prevTopPostUrl, lastOkAt }) => ({
       agencyId,
       boardUrl,
       boardName,
       prevTopPostUrl,
+      lastOkAt,
     }));
 }

@@ -338,7 +338,12 @@ export interface BulkCrawlStatusResponse {
   runs: WorkflowRunSummary[];
 }
 
-export type BoardHealthStatus = 'healthy' | 'warning_zero' | 'error' | 'never_checked';
+export type BoardHealthStatus =
+  | 'healthy'
+  | 'warning_zero'
+  | 'error'
+  | 'worker_restricted'
+  | 'never_checked';
 
 export interface BoardHealthReportItem {
   boardUrl: string;
@@ -370,6 +375,7 @@ export interface BoardHealthSummaryResponse {
   healthyBoards: number;
   warningZeroBoards: number;
   errorBoards: number;
+  workerRestrictedBoards: number;
   neverCheckedBoards: number;
   items: BoardHealthEntry[];
 }
@@ -378,10 +384,12 @@ export interface BoardWatchRunResponse {
   ok: boolean;
   checkedBoards: number;
   changedAgencies: string[];
+  edgeRestrictedAgencies?: string[];
   dispatched: boolean;
   dispatchReason: string;
   errorBoards: number;
   warningZeroBoards: number;
+  workerRestrictedBoards: number;
   actionsUrl?: string;
 }
 
