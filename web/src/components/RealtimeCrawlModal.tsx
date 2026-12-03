@@ -17,6 +17,8 @@ export interface RealtimeCrawlStartOptions {
   mode: 'all_18' | 'agencies';
   agencyIds?: string[];
   maxDocsPerAgency?: number;
+  maxPages?: number;
+  query?: string;
 }
 
 interface RealtimeCrawlModalProps {
@@ -26,6 +28,7 @@ interface RealtimeCrawlModalProps {
   totalDocsCount: number;
   batchSummary: CrawlBatchSummary;
   selectedFilterAgencyIds: string[];
+  currentQuery?: string;
   isCrawling: boolean;
   crawlProgress: string | null;
   crawlPercent: number;
@@ -47,6 +50,7 @@ export const RealtimeCrawlModal: React.FC<RealtimeCrawlModalProps> = ({
   totalDocsCount,
   batchSummary,
   selectedFilterAgencyIds,
+  currentQuery = '',
   isCrawling,
   crawlProgress,
   crawlPercent,
@@ -58,6 +62,9 @@ export const RealtimeCrawlModal: React.FC<RealtimeCrawlModalProps> = ({
   onOpenPreview,
 }) => {
   const [selectedIds, setSelectedIds] = useState<string[]>(DEFAULT_AGENCY_SELECTION);
+  const [prioritizeQuery, setPrioritizeQuery] = useState<boolean>(true);
+  const trimmedQuery = currentQuery.trim();
+  const activeCrawlQuery = prioritizeQuery && trimmedQuery ? trimmedQuery : undefined;
 
   useEffect(() => {
     if (!open) return;
@@ -123,11 +130,33 @@ export const RealtimeCrawlModal: React.FC<RealtimeCrawlModalProps> = ({
             </div>
           )}
 
+          {trimmedQuery && (
+            <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-blue-200 bg-blue-50/70 px-3 py-2 text-[11px] font-medium text-blue-950">
+              <input
+                type="checkbox"
+                checked={prioritizeQuery}
+                onChange={(e) => setPrioritizeQuery(e.target.checked)}
+                disabled={isCrawling}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
+              />
+              <span>
+                현재 검색어 <strong>&ldquo;{trimmedQuery}&rdquo;</strong> 관련 게시물 우선 탐색 (최대 2페이지)
+              </span>
+            </label>
+          )}
+
           <div className="flex flex-col gap-2 sm:flex-row">
             <button
               type="button"
               disabled={!isLive || isCrawling}
-              onClick={() => onStartCrawl({ mode: 'all_18', maxDocsPerAgency: 2 })}
+              onClick={() =>
+                onStartCrawl({
+                  mode: 'all_18',
+                  maxDocsPerAgency: 2,
+                  maxPages: 2,
+                  ...(activeCrawlQuery ? { query: activeCrawlQuery } : {}),
+                })
+              }
               className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#1B365D] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#24477a] disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Globe className="h-3.5 w-3.5" />
@@ -141,7 +170,9 @@ export const RealtimeCrawlModal: React.FC<RealtimeCrawlModalProps> = ({
                   onStartCrawl({
                     mode: 'agencies',
                     agencyIds: selectedFilterAgencyIds,
-                    maxDocsPerAgency: 3,
+                    maxDocsPerAgency: 4,
+                    maxPages: 2,
+                    ...(activeCrawlQuery ? { query: activeCrawlQuery } : {}),
                   })
                 }
                 className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-blue-300 bg-blue-50 px-4 py-2.5 text-xs font-semibold text-blue-900 hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-50"
@@ -185,7 +216,9 @@ export const RealtimeCrawlModal: React.FC<RealtimeCrawlModalProps> = ({
                 onStartCrawl({
                   mode: 'agencies',
                   agencyIds: selectedIds,
-                  maxDocsPerAgency: 3,
+                  maxDocsPerAgency: 4,
+                  maxPages: 2,
+                  ...(activeCrawlQuery ? { query: activeCrawlQuery } : {}),
                 })
               }
               className="mt-3 inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"

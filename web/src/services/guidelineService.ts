@@ -42,6 +42,8 @@ export interface GuidelineService {
   triggerRealtimeCrawl(request?: {
     agencyIds?: string[];
     maxDocsPerAgency?: number;
+    maxPages?: number;
+    query?: string;
   }): Promise<CrawlRunResponse | null>;
   askTelegramBot(query: string): Promise<TelegramBotReply>;
 }
@@ -164,6 +166,8 @@ export class MockGuidelineService implements GuidelineService {
   async triggerRealtimeCrawl(_request?: {
     agencyIds?: string[];
     maxDocsPerAgency?: number;
+    maxPages?: number;
+    query?: string;
   }): Promise<CrawlRunResponse | null> {
     return null;
   }
@@ -415,7 +419,12 @@ export class ApiGuidelineService implements GuidelineService {
   }
 
   async triggerRealtimeCrawl(
-    request: { agencyIds?: string[]; maxDocsPerAgency?: number } = {}
+    request: {
+      agencyIds?: string[];
+      maxDocsPerAgency?: number;
+      maxPages?: number;
+      query?: string;
+    } = {}
   ): Promise<CrawlRunResponse> {
     const resp = await fetch(`${this.baseUrl}/api/crawl/realtime`, {
       method: 'POST',

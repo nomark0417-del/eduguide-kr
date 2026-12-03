@@ -10,6 +10,8 @@ AGENCIES: List[Dict[str, Any]] = [
         "boardUrls": [
             "https://www.moe.go.kr/boardCnts/listRenew.do?boardID=316&m=0302&s=moe",
             "https://www.moe.go.kr/boardCnts/listRenew.do?boardID=333&m=0501&s=moe",
+            "https://www.moe.go.kr/boardCnts/listRenew.do?boardID=141&m=0301&s=moe",
+            "https://www.moe.go.kr/boardCnts/listRenew.do?boardID=193&m=020601&s=moe",
         ],
     },
     {
@@ -33,6 +35,8 @@ AGENCIES: List[Dict[str, Any]] = [
         "boardUrls": [
             "https://www.pen.go.kr/main/na/ntt/selectNttList.do?mi=30161&bbsId=2304",
             "https://www.pen.go.kr/main/na/ntt/selectNttList.do?mi=30146&bbsId=2285",
+            "https://www.pen.go.kr/main/na/ntt/selectNttList.do?mi=30212&bbsId=2369",
+            "https://www.pen.go.kr/main/na/ntt/selectNttList.do?mi=30227&bbsId=2392",
         ],
     },
     {
@@ -56,6 +60,8 @@ AGENCIES: List[Dict[str, Any]] = [
         "boardUrls": [
             "https://www.ice.go.kr/ice/na/ntt/selectNttList.do?mi=11689&bbsId=1495",
             "https://www.ice.go.kr/ice/na/ntt/selectNttList.do?mi=10840&bbsId=1482",
+            "https://www.ice.go.kr/ice/na/ntt/selectNttList.do?mi=11692&bbsId=1497",
+            "https://www.ice.go.kr/ice/na/ntt/selectNttList.do?mi=11690&bbsId=1496",
         ],
     },
     {
@@ -91,6 +97,8 @@ AGENCIES: List[Dict[str, Any]] = [
         "boardUrls": [
             "https://use.go.kr/user/bbs/BD_selectBbsList.do?q_bbsSn=1940",
             "https://use.go.kr/user/bbs/BD_selectBbsList.do?q_bbsSn=1913",
+            "https://use.go.kr/user/bbs/BD_selectBbsList.do?q_bbsSn=1839",
+            "https://use.go.kr/user/bbs/BD_selectBbsList.do?q_bbsSn=1933",
         ],
     },
     {
@@ -102,6 +110,8 @@ AGENCIES: List[Dict[str, Any]] = [
         "boardUrls": [
             "https://www.sje.go.kr/sje/na/ntt/selectNttList.do?mi=52508&bbsId=118",
             "https://www.sje.go.kr/sje/na/ntt/selectNttList.do?mi=52629&bbsId=2001",
+            "https://www.sje.go.kr/sje/na/ntt/selectNttList.do?bbsId=955&mi=52522",
+            "https://www.sje.go.kr/sje/na/ntt/selectNttList.do?mi=52120&bbsId=104",
         ],
     },
     {
@@ -159,7 +169,9 @@ AGENCIES: List[Dict[str, Any]] = [
         "region": "호남",
         "portalUrl": "https://www.jbe.go.kr",
         "boardUrls": [
-            "https://www.jbe.go.kr/open/board/list.jbe?boardId=BBS_0000113&menuCd=DOM_000001001001006000"
+            "https://www.jbe.go.kr/open/board/list.jbe?boardId=BBS_0000113&menuCd=DOM_000001001001006000",
+            "https://www.jbe.go.kr/open/board/list.jbe?boardId=BBS_0000004",
+            "https://www.jbe.go.kr/open/board/list.jbe?boardId=BBS_0000120",
         ],
     },
     {
@@ -183,6 +195,8 @@ AGENCIES: List[Dict[str, Any]] = [
         "boardUrls": [
             "https://www.gbe.kr/main/na/ntt/selectNttList.do?mi=3432&bbsId=1875",
             "https://www.gbe.kr/main/na/ntt/selectNttList.do?mi=3439&bbsId=1876",
+            "https://www.gbe.kr/main/na/ntt/selectNttList.do?mi=3372&bbsId=1852",
+            "https://www.gbe.kr/main/na/ntt/selectNttList.do?mi=11663&bbsId=3425",
         ],
     },
     {

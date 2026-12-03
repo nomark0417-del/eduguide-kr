@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildPaginatedBoardUrl,
   detectFormatFromHeaderBytes,
   extractAttachmentLinksFromDetailHtml,
   extractPostBodyExcerpt,
   extractPostLinksFromHtml,
   parseContentDispositionFilename,
+  runCrawlPipeline,
 } from './crawler';
+import { AGENCIES_WITH_BOARDS } from './data/agencyBoards';
 import worker, { resolveScheduledSlice, type WorkerEnv } from './index';
 import {
   assertPublicUrl,
@@ -1269,5 +1272,122 @@ describe('Worker HTTP routes with memory D1', () => {
     expect(files).toHaveLength(1);
     expect(files[0].fileUrl).toBe('https://www.cbe.go.kr/comm/nttFileDownload.do?fileKey=real1');
     expect(files[0].fileName).toBe('2026 학사운영 지침.hwpx');
+  });
+
+  it('covers all 18 agencies with at least 3 verified public boards each', () => {
+    expect(AGENCIES_WITH_BOARDS).toHaveLength(18);
+    for (const agency of AGENCIES_WITH_BOARDS) {
+      expect(agency.boardUrls.length).toBeGreaterThanOrEqual(3);
+      for (const boardUrl of agency.boardUrls) {
+        expect(() => assertPublicUrl(boardUrl)).not.toThrow();
+      }
+    }
+  });
+
+  it('builds paginated board URLs across all 5 Korean education CMS families', () => {
+    expect(
+      buildPaginatedBoardUrl(
+        'https://www.moe.go.kr/boardCnts/listRenew.do?boardID=316&m=0302&s=moe',
+        1
+      )
+    ).toBe('https://www.moe.go.kr/boardCnts/listRenew.do?boardID=316&m=0302&s=moe');
+
+    const moeP2 = buildPaginatedBoardUrl(
+      'https://www.moe.go.kr/boardCnts/listRenew.do?boardID=316&m=0302&s=moe',
+      2
+    );
+    expect(moeP2).toContain('page=2');
+    expect(moeP2).toContain('type=default');
+
+    expect(
+      buildPaginatedBoardUrl(
+        'https://www.pen.go.kr/main/na/ntt/selectNttList.do?mi=30161&bbsId=2304',
+        2
+      )
+    ).toContain('currPage=2');
+
+    expect(
+      buildPaginatedBoardUrl(
+        'https://buseo.sen.go.kr/buseo/bu05/user/bbs/BD_selectBbsList.do?q_bbsSn=1199',
+        3
+      )
+    ).toContain('q_currPage=3');
+
+    expect(
+      buildPaginatedBoardUrl(
+        'https://www.jbe.go.kr/open/board/list.jbe?boardId=BBS_0000113',
+        2
+      )
+    ).toContain('startPage=2');
+
+    expect(
+      buildPaginatedBoardUrl(
+        'https://www.gwe.go.kr/main/bbs/list.do?key=bTIzMDcyMTExOTg1NTA=',
+        2
+      )
+    ).toContain('pageIndex=2');
+  });
+
+  it('fetches page 2 when page 1 is already indexed and prioritizes query-matched posts', async () => {
+    const env = makeTestEnv();
+    const originalFetch = globalThis.fetch;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      if (urlStr.includes('boardID=316') && urlStr.includes('page=2')) {
+        return new Response(
+          `<a href="#none" onclick="goView('316', '2001', '0');">일반 안내</a>
+           <a href="#none" onclick="goView('316', '2002', '0');">2026 늘봄학교 운영 지침</a>`,
+          { status: 200, headers: { 'Content-Type': 'text/html' } }
+        );
+      }
+      if (urlStr.includes('boardCnts/listRenew.do')) {
+        return new Response(
+          `<a href="https://www.moe.go.kr/boardCnts/list.do?boardID=316">2026학년도 공립 초·중등학교 회계 예산편성 기본지침.hwpx</a>`,
+          { status: 200, headers: { 'Content-Type': 'text/html' } }
+        );
+      }
+      if (urlStr.includes('boardSeq=2002')) {
+        return new Response(
+          `<div class="board_view"><p>2026학년도 늘봄학교 운영 기본지침 안내문입니다. 각급 학교에서는 참고 바랍니다.</p><a href="/upload/neulbom_2026.hwpx">늘봄학교_운영지침.hwpx</a></div>`,
+          { status: 200, headers: { 'Content-Type': 'text/html' } }
+        );
+      }
+      if (urlStr.includes('boardSeq=2001')) {
+        return new Response(
+          `<div class="board_view"><a href="/upload/other_2026.pdf">일반안내.pdf</a></div>`,
+          { status: 200, headers: { 'Content-Type': 'text/html' } }
+        );
+      }
+      if (urlStr.includes('/upload/neulbom_2026.hwpx')) {
+        if ((init?.method ?? 'GET') === 'HEAD') {
+          return new Response(null, {
+            status: 200,
+            headers: {
+              'content-disposition': 'attachment; filename="neulbom_2026.hwpx"',
+              'content-length': '2048',
+            },
+          });
+        }
+        return new Response(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const result = await runCrawlPipeline(env.DB, env, {
+        dryRun: false,
+        agencyIds: ['moe'],
+        maxDocsPerAgency: 1,
+        maxPages: 2,
+        query: '늘봄학교',
+        includeOpenGoKr: false,
+      });
+
+      expect(result.documentsIngested).toBe(1);
+      expect(result.ingestedDocs?.[0].title).toContain('늘봄학교');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

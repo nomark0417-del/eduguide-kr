@@ -212,7 +212,12 @@ describe('ApiGuidelineService', () => {
     vi.stubGlobal('fetch', fetchMock);
     const service = new ApiGuidelineService('http://127.0.0.1:8000');
 
-    const ok = await service.triggerRealtimeCrawl({ agencyIds: ['moe'], maxDocsPerAgency: 2 });
+    const ok = await service.triggerRealtimeCrawl({
+      agencyIds: ['moe'],
+      maxDocsPerAgency: 3,
+      maxPages: 2,
+      query: '늘봄학교',
+    });
     expect(ok?.documentsIngested).toBe(1);
     expect(ok?.ingestedDocs?.[0].id).toBe('moe-2026-abcd');
     expect(String(fetchMock.mock.calls[0][0])).toBe(
@@ -223,7 +228,9 @@ describe('ApiGuidelineService', () => {
     expect(init.headers).toEqual({ 'Content-Type': 'application/json' });
     expect(JSON.parse(String(init.body))).toEqual({
       agencyIds: ['moe'],
-      maxDocsPerAgency: 2,
+      maxDocsPerAgency: 3,
+      maxPages: 2,
+      query: '늘봄학교',
     });
 
     await expect(service.triggerRealtimeCrawl({ agencyIds: ['moe'] })).rejects.toThrow(

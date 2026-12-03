@@ -226,6 +226,8 @@ export interface CrawlRunRequest {
   dryRun?: boolean;
   agencyIds?: string[];
   maxDocsPerAgency?: number;
+  maxPages?: number;
+  query?: string;
   includeOpenGoKr?: boolean;
 }
 

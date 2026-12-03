@@ -669,7 +669,9 @@ export function App() {
         try {
           const res = await guidelineService.triggerRealtimeCrawl({
             agencyIds: slice,
-            maxDocsPerAgency: options.maxDocsPerAgency ?? 2,
+            maxDocsPerAgency: options.maxDocsPerAgency ?? 3,
+            maxPages: options.maxPages ?? 2,
+            ...(options.query?.trim() ? { query: options.query.trim() } : {}),
           });
           if (!res) {
             setToastMessage('로컬 목업 모드에서는 실시간 수집을 실행할 수 없습니다.');
@@ -740,7 +742,9 @@ export function App() {
       void handleRealtimeCrawl({
         mode: 'agencies',
         agencyIds: filters.agencyIds,
-        maxDocsPerAgency: 3,
+        maxDocsPerAgency: 4,
+        maxPages: 2,
+        ...(filters.query.trim() ? { query: filters.query.trim() } : {}),
       });
       return;
     }
@@ -1067,6 +1071,7 @@ export function App() {
         totalDocsCount={allDocs.length}
         batchSummary={batchSummary}
         selectedFilterAgencyIds={filters.agencyIds}
+        currentQuery={filters.query}
         isCrawling={isCrawling}
         crawlProgress={crawlProgress}
         crawlPercent={crawlPercent}

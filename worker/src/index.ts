@@ -484,6 +484,8 @@ async function handleApiRequest(
     const body = (await request.json().catch(() => ({}))) as {
       agencyIds?: unknown;
       maxDocsPerAgency?: unknown;
+      maxPages?: unknown;
+      query?: unknown;
     };
 
     const validIds = new Set(AGENCIES_WITH_BOARDS.map((a) => a.id));
@@ -502,9 +504,14 @@ async function handleApiRequest(
       : ['moe', 'seoul', 'busan']
     ).slice(0, REALTIME_MAX_AGENCIES);
     const maxDocsPerAgency = Math.min(
-      3,
-      Math.max(1, Number(body.maxDocsPerAgency) || 2)
+      4,
+      Math.max(1, Number(body.maxDocsPerAgency) || 3)
     );
+    const maxPages = Math.min(2, Math.max(1, Number(body.maxPages) || 2));
+    const query =
+      typeof body.query === 'string' && body.query.trim()
+        ? body.query.trim().slice(0, 80)
+        : undefined;
 
     const nowMs = Date.now();
     const runnableIds: string[] = [];
@@ -544,6 +551,8 @@ async function handleApiRequest(
       dryRun: false,
       agencyIds: runnableIds,
       maxDocsPerAgency,
+      maxPages,
+      ...(query ? { query } : {}),
       includeOpenGoKr: false,
     });
     return jsonResponse({

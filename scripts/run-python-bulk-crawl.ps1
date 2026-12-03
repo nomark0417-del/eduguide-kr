@@ -1,8 +1,8 @@
 ﻿[CmdletBinding()]
 param(
     [string]$Agencies = 'all',
-    [int]$MaxPages = 3,
-    [int]$MaxDocsPerAgency = 15,
+    [int]$MaxPages = 5,
+    [int]$MaxDocsPerAgency = 35,
     [int]$MaxFileMb = 25,
     [int]$BatchSize = 5,
     [string]$WorkerUrl = 'https://eduguide-kr.nomark0417.workers.dev',

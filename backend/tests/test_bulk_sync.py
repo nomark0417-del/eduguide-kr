@@ -137,6 +137,8 @@ def test_sanitize_utf8_strips_unpaired_surrogates_and_nul():
 
 def test_bulk_sync_parse_args_supports_metadata_upgrade_and_r2_flags():
     defaults = parse_args([])
+    assert defaults.max_pages == 5
+    assert defaults.max_docs_per_agency == 35
     assert defaults.upgrade_metadata_only is True
     assert defaults.upload_r2 == "auto"
     assert defaults.backfill_r2 is False
@@ -147,3 +149,14 @@ def test_bulk_sync_parse_args_supports_metadata_upgrade_and_r2_flags():
     assert custom.upgrade_metadata_only is False
     assert custom.upload_r2 == "always"
     assert custom.backfill_r2 is True
+
+
+def test_seed_catalog_covers_all_18_agencies_with_at_least_3_public_boards():
+    from app.data.seed_catalog import AGENCIES
+    from app.security import assert_public_url
+
+    assert len(AGENCIES) == 18
+    for agency in AGENCIES:
+        assert len(agency["boardUrls"]) >= 3, agency["id"]
+        for url in agency["boardUrls"]:
+            assert_public_url(url)
