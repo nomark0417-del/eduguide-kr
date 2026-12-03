@@ -1,6 +1,9 @@
-import { getAgencyById, SOURCE_CHANNEL_LABELS } from '../../web/src/data/agencies';
+import { AGENCIES, getAgencyById, SOURCE_CHANNEL_LABELS } from '../../web/src/data/agencies';
 import { MOCK_LAW_BUNDLES } from '../../web/src/data/mockLaws';
 import type {
+  BulkCrawlDispatchRequest,
+  BulkCrawlDispatchResponse,
+  BulkCrawlStatusResponse,
   EducationOrdinance,
   LawBundle,
   LawSearchResponse,
@@ -9,6 +12,7 @@ import type {
   RagAnswer,
   RagCitation,
   TelegramBotReply,
+  WorkflowRunSummary,
 } from '../../web/src/types/guideline';
 import {
   findLegalBasisForQuery,
@@ -938,5 +942,310 @@ export async function handleTelegramWebhook(
     type: 'message',
     reply,
     telegramSend,
+  };
+}
+
+const GITHUB_OWNER = 'nomark0417-del';
+const GITHUB_REPO = 'eduguide-kr';
+const GITHUB_WORKFLOW_FILE = 'daily-bulk-crawl.yml';
+const GITHUB_WORKFLOW_REF = 'main';
+const GITHUB_ACTIONS_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/actions/workflows/${GITHUB_WORKFLOW_FILE}`;
+const GITHUB_WORKFLOW_BASE_API = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/workflows/${GITHUB_WORKFLOW_FILE}`;
+const GITHUB_API_TIMEOUT_MS = 10000;
+const VALID_AGENCY_ID_SET = new Set(AGENCIES.map((agency) => agency.id));
+
+export interface ServiceHttpResult<T> {
+  status: number;
+  body: T | { detail: string };
+}
+
+type GitHubEnv = Env & {
+  GITHUB_DISPATCH_TOKEN?: string;
+};
+
+function normalizeBoundedInt(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+  label: string
+): { ok: true; value: number } | { ok: false; detail: string } {
+  if (value === undefined || value === null || value === '') {
+    return { ok: true, value: fallback };
+  }
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) {
+    return { ok: false, detail: `${label} 값이 올바른 숫자가 아닙니다.` };
+  }
+  return {
+    ok: true,
+    value: Math.min(max, Math.max(min, Math.trunc(parsed))),
+  };
+}
+
+function normalizeBulkCrawlInputs(
+  req?: BulkCrawlDispatchRequest
+):
+  | {
+      ok: true;
+      inputs: {
+        agencies: string;
+        max_pages: string;
+        max_docs_per_agency: string;
+      };
+    }
+  | { ok: false; detail: string } {
+  let agencies = 'all';
+  const rawAgencies = typeof req?.agencies === 'string' ? req.agencies.trim() : '';
+  if (rawAgencies && rawAgencies.toLowerCase() !== 'all') {
+    const tokens = rawAgencies
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean);
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const token of tokens) {
+      if (!VALID_AGENCY_ID_SET.has(token)) {
+        return {
+          ok: false,
+          detail: `지원하지 않는 기관 코드입니다: ${token}`,
+        };
+      }
+      if (!seen.has(token)) {
+        seen.add(token);
+        deduped.push(token);
+      }
+    }
+    if (deduped.length > 0) {
+      agencies = deduped.join(',');
+    }
+  }
+
+  const maxPages = normalizeBoundedInt(req?.maxPages, 5, 1, 20, 'maxPages');
+  if (!maxPages.ok) return maxPages;
+
+  const maxDocs = normalizeBoundedInt(
+    req?.maxDocsPerAgency,
+    60,
+    1,
+    200,
+    'maxDocsPerAgency'
+  );
+  if (!maxDocs.ok) return maxDocs;
+
+  return {
+    ok: true,
+    inputs: {
+      agencies,
+      max_pages: String(maxPages.value),
+      max_docs_per_agency: String(maxDocs.value),
+    },
+  };
+}
+
+async function callGitHubActionsApi(
+  token: string,
+  url: string,
+  init: RequestInit = {}
+): Promise<
+  | { ok: true; response: Response }
+  | { ok: false; status: number; detail: string }
+> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), GITHUB_API_TIMEOUT_MS);
+  try {
+    const headers = new Headers(init.headers);
+    headers.set('Accept', 'application/vnd.github+json');
+    headers.set('Authorization', `Bearer ${token}`);
+    headers.set('X-GitHub-Api-Version', '2022-11-28');
+    headers.set('User-Agent', 'eduguide-kr-worker/1.0');
+
+    const response = await fetch(url, {
+      ...init,
+      headers,
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) {
+        return {
+          ok: false,
+          status: 502,
+          detail:
+            'GitHub Actions 실행 권한이 거부되었습니다. GITHUB_DISPATCH_TOKEN의 Actions (Read and write) 권한과 만료 여부를 확인해 주세요.',
+        };
+      }
+      if (response.status === 404 || response.status === 422) {
+        return {
+          ok: false,
+          status: 502,
+          detail:
+            'GitHub Actions 워크플로(daily-bulk-crawl.yml) 또는 main 브랜치를 찾지 못했습니다.',
+        };
+      }
+      return {
+        ok: false,
+        status: 502,
+        detail: `GitHub Actions API 호출에 실패했습니다 (HTTP ${response.status}). 잠시 후 다시 시도해 주세요.`,
+      };
+    }
+    return { ok: true, response };
+  } catch {
+    return {
+      ok: false,
+      status: 502,
+      detail:
+        'GitHub Actions API 연결 시간이 초과되었거나 네트워크 오류가 발생했습니다.',
+    };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+function parseWorkflowRuns(payload: unknown): WorkflowRunSummary[] {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return [];
+  }
+  const rawRuns = (payload as { workflow_runs?: unknown }).workflow_runs;
+  if (!Array.isArray(rawRuns)) {
+    return [];
+  }
+
+  const runs: WorkflowRunSummary[] = [];
+  for (const item of rawRuns) {
+    if (!item || typeof item !== 'object') continue;
+    const raw = item as Record<string, unknown>;
+    const id = typeof raw.id === 'number' ? raw.id : Number(raw.id);
+    const runNumber =
+      typeof raw.run_number === 'number' ? raw.run_number : Number(raw.run_number);
+    if (!Number.isFinite(id)) continue;
+    const rawUrl = typeof raw.html_url === 'string' ? raw.html_url.trim() : '';
+    const htmlUrl = rawUrl.startsWith('https://github.com/')
+      ? rawUrl
+      : GITHUB_ACTIONS_URL;
+    runs.push({
+      id,
+      runNumber: Number.isFinite(runNumber) ? runNumber : 0,
+      status: typeof raw.status === 'string' ? raw.status : 'unknown',
+      conclusion:
+        typeof raw.conclusion === 'string' ? raw.conclusion : null,
+      event: typeof raw.event === 'string' ? raw.event : 'workflow_dispatch',
+      createdAt: typeof raw.created_at === 'string' ? raw.created_at : '',
+      updatedAt: typeof raw.updated_at === 'string' ? raw.updated_at : '',
+      htmlUrl,
+    });
+  }
+  return runs;
+}
+
+export async function dispatchGithubBulkCrawl(
+  env: GitHubEnv,
+  req?: BulkCrawlDispatchRequest
+): Promise<ServiceHttpResult<BulkCrawlDispatchResponse>> {
+  const token = env.GITHUB_DISPATCH_TOKEN?.trim() ?? '';
+  if (!token) {
+    return {
+      status: 503,
+      body: {
+        detail:
+          'GitHub Actions 트리거 토큰(GITHUB_DISPATCH_TOKEN)이 아직 Cloudflare Worker에 설정되지 않았습니다.',
+      },
+    };
+  }
+
+  const normalized = normalizeBulkCrawlInputs(req);
+  if (!normalized.ok) {
+    return {
+      status: 400,
+      body: { detail: normalized.detail },
+    };
+  }
+
+  const dispatchResult = await callGitHubActionsApi(
+    token,
+    `${GITHUB_WORKFLOW_BASE_API}/dispatches`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ref: GITHUB_WORKFLOW_REF,
+        inputs: normalized.inputs,
+      }),
+    }
+  );
+  if (!dispatchResult.ok) {
+    return {
+      status: dispatchResult.status,
+      body: { detail: dispatchResult.detail },
+    };
+  }
+
+  // Best-effort snapshot of recent runs; never fail a successful dispatch if runs fetch lags
+  let latestRun: WorkflowRunSummary | null = null;
+  try {
+    const runsResult = await callGitHubActionsApi(
+      token,
+      `${GITHUB_WORKFLOW_BASE_API}/runs?per_page=3`
+    );
+    if (runsResult.ok) {
+      const payload = await runsResult.response.json().catch(() => null);
+      const parsedRuns = parseWorkflowRuns(payload);
+      latestRun = parsedRuns[0] ?? null;
+    }
+  } catch {
+    latestRun = null;
+  }
+
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      dispatched: true,
+      repo: `${GITHUB_OWNER}/${GITHUB_REPO}`,
+      workflowFile: GITHUB_WORKFLOW_FILE,
+      ref: GITHUB_WORKFLOW_REF,
+      inputs: normalized.inputs,
+      actionsUrl: GITHUB_ACTIONS_URL,
+      message:
+        'GitHub Actions Python 전체 본문·자치법규 대량수집 워크플로 실행을 요청했습니다.',
+      latestRun,
+    },
+  };
+}
+
+export async function fetchGithubBulkCrawlStatus(
+  env: GitHubEnv
+): Promise<ServiceHttpResult<BulkCrawlStatusResponse>> {
+  const token = env.GITHUB_DISPATCH_TOKEN?.trim() ?? '';
+  if (!token) {
+    return {
+      status: 503,
+      body: {
+        detail:
+          'GitHub Actions 트리거 토큰(GITHUB_DISPATCH_TOKEN)이 아직 Cloudflare Worker에 설정되지 않았습니다.',
+      },
+    };
+  }
+
+  const runsResult = await callGitHubActionsApi(
+    token,
+    `${GITHUB_WORKFLOW_BASE_API}/runs?per_page=5`
+  );
+  if (!runsResult.ok) {
+    return {
+      status: runsResult.status,
+      body: { detail: runsResult.detail },
+    };
+  }
+
+  const payload = await runsResult.response.json().catch(() => null);
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      repo: `${GITHUB_OWNER}/${GITHUB_REPO}`,
+      workflowFile: GITHUB_WORKFLOW_FILE,
+      actionsUrl: GITHUB_ACTIONS_URL,
+      runs: parseWorkflowRuns(payload),
+    },
   };
 }

@@ -1869,3 +1869,251 @@ describe('Worker HTTP routes with memory D1', () => {
     }
   });
 });
+
+describe('GitHub Actions bulk crawl dispatch proxy', () => {
+  it('reports modes.githubDispatch in /health based on GITHUB_DISPATCH_TOKEN', async () => {
+    const unconfiguredResp = await worker.fetch(
+      new Request('https://worker.test/health'),
+      makeTestEnv(),
+      dummyCtx
+    );
+    expect(unconfiguredResp.status).toBe(200);
+    const unconfiguredJson = (await unconfiguredResp.json()) as {
+      modes: { githubDispatch?: string };
+    };
+    expect(unconfiguredJson.modes.githubDispatch).toBe('unconfigured');
+
+    const liveResp = await worker.fetch(
+      new Request('https://worker.test/health'),
+      makeTestEnv({ GITHUB_DISPATCH_TOKEN: 'ghp_test_token_123' } as Partial<WorkerEnv>),
+      dummyCtx
+    );
+    expect(liveResp.status).toBe(200);
+    const liveJson = (await liveResp.json()) as {
+      modes: { githubDispatch?: string };
+    };
+    expect(liveJson.modes.githubDispatch).toBe('live');
+  });
+
+  it('rejects missing/invalid X-Crawl-Token with 403 and missing GITHUB_DISPATCH_TOKEN with 503', async () => {
+    const noTokenDispatch = await worker.fetch(
+      new Request('https://worker.test/api/admin/bulk-crawl/dispatch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agencies: 'all' }),
+      }),
+      makeTestEnv({ GITHUB_DISPATCH_TOKEN: 'ghp_test_token_123' } as Partial<WorkerEnv>),
+      dummyCtx
+    );
+    expect(noTokenDispatch.status).toBe(403);
+
+    const wrongTokenStatus = await worker.fetch(
+      new Request('https://worker.test/api/admin/bulk-crawl/status', {
+        headers: { 'X-Crawl-Token': 'wrong-token' },
+      }),
+      makeTestEnv({ GITHUB_DISPATCH_TOKEN: 'ghp_test_token_123' } as Partial<WorkerEnv>),
+      dummyCtx
+    );
+    expect(wrongTokenStatus.status).toBe(403);
+
+    const unconfiguredDispatch = await worker.fetch(
+      new Request('https://worker.test/api/admin/bulk-crawl/dispatch', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Crawl-Token': 'crawl-secret-ok',
+        },
+        body: JSON.stringify({ agencies: 'all' }),
+      }),
+      makeTestEnv(),
+      dummyCtx
+    );
+    expect(unconfiguredDispatch.status).toBe(503);
+
+    const unconfiguredStatus = await worker.fetch(
+      new Request('https://worker.test/api/admin/bulk-crawl/status', {
+        headers: { 'X-Crawl-Token': 'crawl-secret-ok' },
+      }),
+      makeTestEnv(),
+      dummyCtx
+    );
+    expect(unconfiguredStatus.status).toBe(503);
+  });
+
+  it('validates agencies input, dispatches workflow_dispatch on main, and parses workflow runs without leaking tokens', async () => {
+    const env = makeTestEnv({
+      GITHUB_DISPATCH_TOKEN: 'ghp_super_secret_do_not_leak',
+    } as Partial<WorkerEnv>);
+
+    const badAgencyResp = await worker.fetch(
+      new Request('https://worker.test/api/admin/bulk-crawl/dispatch', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Crawl-Token': 'crawl-secret-ok',
+        },
+        body: JSON.stringify({ agencies: 'invalid_agency_id' }),
+      }),
+      env,
+      dummyCtx
+    );
+    expect(badAgencyResp.status).toBe(400);
+
+    const capturedRequests: Array<{
+      url: string;
+      method: string;
+      headers: Record<string, string>;
+      body?: string;
+    }> = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const reqUrl = String(input);
+      const headersRecord: Record<string, string> = {};
+      if (init?.headers) {
+        const h = new Headers(init.headers);
+        h.forEach((v, k) => {
+          headersRecord[k.toLowerCase()] = v;
+        });
+      }
+      capturedRequests.push({
+        url: reqUrl,
+        method: init?.method ?? 'GET',
+        headers: headersRecord,
+        body: typeof init?.body === 'string' ? init.body : undefined,
+      });
+
+      if (reqUrl.endsWith('/dispatches')) {
+        return new Response(null, { status: 204 });
+      }
+      if (reqUrl.includes('/runs')) {
+        return new Response(
+          JSON.stringify({
+            workflow_runs: [
+              {
+                id: 987654321,
+                run_number: 42,
+                status: 'queued',
+                conclusion: null,
+                event: 'workflow_dispatch',
+                created_at: '2026-12-03T08:00:00Z',
+                updated_at: '2026-12-03T08:00:02Z',
+                html_url:
+                  'https://github.com/nomark0417-del/eduguide-kr/actions/runs/987654321',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('unexpected', { status: 500 });
+    }) as typeof fetch;
+
+    try {
+      const dispatchResp = await worker.fetch(
+        new Request('https://worker.test/api/admin/bulk-crawl/dispatch', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Crawl-Token': 'crawl-secret-ok',
+          },
+          body: JSON.stringify({
+            agencies: 'moe, seoul',
+            maxPages: 7,
+            maxDocsPerAgency: 80,
+          }),
+        }),
+        env,
+        dummyCtx
+      );
+      expect(dispatchResp.status).toBe(200);
+      const dispatchJson = (await dispatchResp.json()) as {
+        ok: boolean;
+        dispatched: boolean;
+        repo: string;
+        workflowFile: string;
+        ref: string;
+        inputs: {
+          agencies: string;
+          max_pages: string;
+          max_docs_per_agency: string;
+        };
+        actionsUrl: string;
+        latestRun?: { id: number; runNumber: number; status: string } | null;
+      };
+      expect(dispatchJson.ok).toBe(true);
+      expect(dispatchJson.dispatched).toBe(true);
+      expect(dispatchJson.repo).toBe('nomark0417-del/eduguide-kr');
+      expect(dispatchJson.workflowFile).toBe('daily-bulk-crawl.yml');
+      expect(dispatchJson.ref).toBe('main');
+      expect(dispatchJson.inputs).toEqual({
+        agencies: 'moe,seoul',
+        max_pages: '7',
+        max_docs_per_agency: '80',
+      });
+      expect(dispatchJson.latestRun?.id).toBe(987654321);
+      expect(dispatchJson.latestRun?.runNumber).toBe(42);
+      expect(JSON.stringify(dispatchJson)).not.toContain('ghp_super_secret_do_not_leak');
+
+      expect(capturedRequests[0].url).toBe(
+        'https://api.github.com/repos/nomark0417-del/eduguide-kr/actions/workflows/daily-bulk-crawl.yml/dispatches'
+      );
+      expect(capturedRequests[0].method).toBe('POST');
+      expect(capturedRequests[0].headers['authorization']).toBe(
+        'Bearer ghp_super_secret_do_not_leak'
+      );
+      expect(capturedRequests[0].headers['x-github-api-version']).toBe('2022-11-28');
+      expect(JSON.parse(capturedRequests[0].body ?? '{}')).toEqual({
+        ref: 'main',
+        inputs: {
+          agencies: 'moe,seoul',
+          max_pages: '7',
+          max_docs_per_agency: '80',
+        },
+      });
+
+      const statusResp = await worker.fetch(
+        new Request('https://worker.test/api/admin/bulk-crawl/status', {
+          headers: { 'X-Crawl-Token': 'crawl-secret-ok' },
+        }),
+        env,
+        dummyCtx
+      );
+      expect(statusResp.status).toBe(200);
+      const statusJson = (await statusResp.json()) as {
+        ok: boolean;
+        runs: Array<{ id: number; runNumber: number; htmlUrl: string }>;
+      };
+      expect(statusJson.ok).toBe(true);
+      expect(statusJson.runs).toHaveLength(1);
+      expect(statusJson.runs[0].htmlUrl).toBe(
+        'https://github.com/nomark0417-del/eduguide-kr/actions/runs/987654321'
+      );
+
+      // GitHub API 403 maps cleanly without leaking the token
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({ message: 'Resource not accessible by personal access token' }),
+          { status: 403 }
+        )) as typeof fetch;
+
+      const forbiddenDispatch = await worker.fetch(
+        new Request('https://worker.test/api/admin/bulk-crawl/dispatch', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Crawl-Token': 'crawl-secret-ok',
+          },
+          body: JSON.stringify({ agencies: 'all' }),
+        }),
+        env,
+        dummyCtx
+      );
+      expect(forbiddenDispatch.status).toBe(502);
+      const forbiddenBody = await forbiddenDispatch.text();
+      expect(forbiddenBody).not.toContain('ghp_super_secret_do_not_leak');
+      expect(forbiddenBody).toContain('Actions');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});

@@ -199,6 +199,7 @@ export interface BackendHealthResponse {
     geminiFileSearch: 'live' | 'local_fallback';
     lawApi: 'live' | 'seed_fallback';
     telegram: 'live' | 'dry_run';
+    githubDispatch?: 'live' | 'unconfigured';
   };
 }
 
@@ -294,6 +295,47 @@ export interface TelegramBotReply {
   legalBasis?: LegalBasisCitation[];
   excludedDeprecatedCount: number;
   timestamp: string;
+}
+
+export interface BulkCrawlDispatchRequest {
+  agencies?: string;
+  maxPages?: number;
+  maxDocsPerAgency?: number;
+}
+
+export interface WorkflowRunSummary {
+  id: number;
+  runNumber: number;
+  status: string;
+  conclusion: string | null;
+  event: string;
+  createdAt: string;
+  updatedAt: string;
+  htmlUrl: string;
+}
+
+export interface BulkCrawlDispatchResponse {
+  ok: boolean;
+  dispatched: boolean;
+  repo: string;
+  workflowFile: string;
+  ref: string;
+  inputs: {
+    agencies: string;
+    max_pages: string;
+    max_docs_per_agency: string;
+  };
+  actionsUrl: string;
+  message: string;
+  latestRun?: WorkflowRunSummary | null;
+}
+
+export interface BulkCrawlStatusResponse {
+  ok: boolean;
+  repo: string;
+  workflowFile: string;
+  actionsUrl: string;
+  runs: WorkflowRunSummary[];
 }
 
 export type AppTab = 'search' | 'law' | 'files' | 'compare';

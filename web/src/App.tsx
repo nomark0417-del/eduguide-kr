@@ -30,6 +30,7 @@ import { guidelineService } from './services/guidelineService';
 import type {
   AppTab,
   BackendHealthResponse,
+  BulkCrawlDispatchRequest,
   CrawlBatchSummary,
   CrawlIngestedDocSummary,
   CrawlRunRequest,
@@ -38,6 +39,7 @@ import type {
   RagAnswer,
   SearchFilters,
   SignedUrlResponse,
+  WorkflowRunSummary,
 } from './types/guideline';
 import {
   buildSignedTxtContent,
@@ -241,6 +243,23 @@ export function App() {
     null
   );
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [isDispatchingBulkCrawl, setIsDispatchingBulkCrawl] = useState(false);
+  const [isRefreshingBulkStatus, setIsRefreshingBulkStatus] = useState(false);
+  const [bulkCrawlMessage, setBulkCrawlMessage] = useState<string | null>(null);
+  const [bulkCrawlRuns, setBulkCrawlRuns] = useState<WorkflowRunSummary[]>([]);
+  const [bulkActionsUrl, setBulkActionsUrl] = useState<string>(
+    'https://github.com/nomark0417-del/eduguide-kr/actions/workflows/daily-bulk-crawl.yml'
+  );
+  const bulkPollTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (bulkPollTimerRef.current !== null) {
+        window.clearTimeout(bulkPollTimerRef.current);
+        bulkPollTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -756,6 +775,124 @@ export function App() {
     setRealtimeModalOpen(true);
   };
 
+  const clearBulkPollTimer = useCallback(() => {
+    if (bulkPollTimerRef.current !== null) {
+      window.clearTimeout(bulkPollTimerRef.current);
+      bulkPollTimerRef.current = null;
+    }
+  }, []);
+
+  const handleRefreshBulkCrawlStatus = useCallback(
+    async (adminToken: string, pollAttempt = 0) => {
+      if (connectionMode !== 'api_live') {
+        setToastMessage('백엔드에 연결된 상태에서만 워크플로 상태를 조회할 수 있습니다.');
+        return;
+      }
+      clearBulkPollTimer();
+      setIsRefreshingBulkStatus(true);
+      try {
+        const res = await guidelineService.getBulkCrawlWorkflowStatus(adminToken);
+        if (!res) {
+          setBulkCrawlMessage('로컬 목업 모드에서는 GitHub Actions 상태를 조회할 수 없습니다.');
+          return;
+        }
+        setBulkActionsUrl(res.actionsUrl);
+        setBulkCrawlRuns(res.runs);
+        const latest = res.runs[0];
+        if (!latest) {
+          setBulkCrawlMessage('아직 기록된 대량수집 실행 이력이 없습니다.');
+          return;
+        }
+        if (latest.status === 'queued' || latest.status === 'in_progress') {
+          const stateLabel =
+            latest.status === 'queued' ? '대기 중(queued)' : '수집 실행 중(in_progress)';
+          setBulkCrawlMessage(
+            `워크플로 #${latest.runNumber} 현재 상태: ${stateLabel} · 완료 시 D1·R2에 자동 반영됩니다.`
+          );
+          if (pollAttempt < 6) {
+            bulkPollTimerRef.current = window.setTimeout(() => {
+              void handleRefreshBulkCrawlStatus(adminToken, pollAttempt + 1);
+            }, 15000);
+          }
+          return;
+        }
+
+        const outcomeLabel =
+          latest.conclusion === 'success'
+            ? '성공 완료'
+            : `종료 (${latest.conclusion ?? latest.status})`;
+        setBulkCrawlMessage(`최근 워크플로 #${latest.runNumber}: ${outcomeLabel}`);
+        if (latest.conclusion === 'success') {
+          const [docs, filtered, summary] = await Promise.all([
+            guidelineService.getAllGuidelines(),
+            guidelineService.listGuidelines(filters),
+            guidelineService.getBatchSummary(),
+          ]);
+          if (docs.length > 0) setAllDocs(docs);
+          setFilteredDocs(filtered);
+          if (summary) setBatchSummary(summary);
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'GitHub Actions 상태 조회 중 오류가 발생했습니다.';
+        setBulkCrawlMessage(msg);
+      } finally {
+        setIsRefreshingBulkStatus(false);
+      }
+    },
+    [clearBulkPollTimer, connectionMode, filters]
+  );
+
+  const handleDispatchBulkCrawl = async (
+    request: BulkCrawlDispatchRequest,
+    adminToken: string
+  ) => {
+    if (isDispatchingBulkCrawl) return;
+    if (connectionMode !== 'api_live') {
+      setToastMessage('백엔드에 연결된 상태에서만 전체 대량수집을 요청할 수 있습니다.');
+      return;
+    }
+
+    clearBulkPollTimer();
+    setIsDispatchingBulkCrawl(true);
+    setBulkCrawlMessage('GitHub Actions 전체 대량수집 워크플로 시작 요청 중...');
+    try {
+      const res = await guidelineService.dispatchBulkCrawlWorkflow(
+        request,
+        adminToken
+      );
+      if (!res) {
+        setBulkCrawlMessage('로컬 목업 모드에서는 GitHub Actions를 호출할 수 없습니다.');
+        return;
+      }
+      setBulkActionsUrl(res.actionsUrl);
+      if (res.latestRun) {
+        setBulkCrawlRuns([res.latestRun]);
+      }
+      const scopeDesc =
+        res.inputs.agencies === 'all'
+          ? '전국 18개 기관 (211개 게시판 + 자치법규)'
+          : res.inputs.agencies;
+      const msg = `${res.message} [대상: ${scopeDesc}]`;
+      setBulkCrawlMessage(msg);
+      setToastMessage('GitHub Actions 전체 대량수집 실행이 요청되었습니다.');
+      bulkPollTimerRef.current = window.setTimeout(() => {
+        void handleRefreshBulkCrawlStatus(adminToken, 0);
+      }, 4500);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'GitHub Actions 실행 요청 중 오류가 발생했습니다.';
+      setBulkCrawlMessage(msg);
+      setToastMessage(msg);
+    } finally {
+      setIsDispatchingBulkCrawl(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-[#F7F8FA] pb-24 text-slate-900">
       <Header
@@ -1014,6 +1151,18 @@ export function App() {
             isCrawling={isCrawling}
             crawlProgress={crawlProgress}
             lastCrawlSummary={lastCrawlSummary}
+            isDispatchingBulkCrawl={isDispatchingBulkCrawl}
+            isRefreshingBulkStatus={isRefreshingBulkStatus}
+            bulkCrawlMessage={bulkCrawlMessage}
+            bulkCrawlRuns={bulkCrawlRuns}
+            bulkActionsUrl={bulkActionsUrl}
+            githubDispatchMode={backendHealth?.modes?.githubDispatch}
+            onDispatchBulkCrawl={(req, tok) =>
+              void handleDispatchBulkCrawl(req, tok)
+            }
+            onRefreshBulkCrawlStatus={(tok) =>
+              void handleRefreshBulkCrawlStatus(tok)
+            }
             onTriggerCrawl={handleTriggerCrawl}
             onRealtimeCrawl={(opts) => void handleRealtimeCrawl(opts)}
             onToggleBookmark={handleToggleBookmark}

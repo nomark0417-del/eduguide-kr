@@ -3,6 +3,9 @@ import { CRAWL_BATCH_SUMMARY, MOCK_GUIDELINES } from '../data/mockGuidelines';
 import { MOCK_EDUCATION_ORDINANCES, MOCK_LAW_BUNDLES } from '../data/mockLaws';
 import type {
   BackendHealthResponse,
+  BulkCrawlDispatchRequest,
+  BulkCrawlDispatchResponse,
+  BulkCrawlStatusResponse,
   CrawlBatchSummary,
   CrawlRunRequest,
   CrawlRunResponse,
@@ -58,6 +61,13 @@ export interface GuidelineService {
     maxPages?: number;
     query?: string;
   }): Promise<CrawlRunResponse | null>;
+  dispatchBulkCrawlWorkflow(
+    request?: BulkCrawlDispatchRequest,
+    adminToken?: string
+  ): Promise<BulkCrawlDispatchResponse | null>;
+  getBulkCrawlWorkflowStatus(
+    adminToken?: string
+  ): Promise<BulkCrawlStatusResponse | null>;
   askTelegramBot(query: string): Promise<TelegramBotReply>;
 }
 
@@ -194,6 +204,19 @@ export class MockGuidelineService implements GuidelineService {
     maxPages?: number;
     query?: string;
   }): Promise<CrawlRunResponse | null> {
+    return null;
+  }
+
+  async dispatchBulkCrawlWorkflow(
+    _request?: BulkCrawlDispatchRequest,
+    _adminToken?: string
+  ): Promise<BulkCrawlDispatchResponse | null> {
+    return null;
+  }
+
+  async getBulkCrawlWorkflowStatus(
+    _adminToken?: string
+  ): Promise<BulkCrawlStatusResponse | null> {
     return null;
   }
 
@@ -502,6 +525,62 @@ export class ApiGuidelineService implements GuidelineService {
       throw new Error(`실시간 수집 요청 실패 (${resp.status}): ${detail}`);
     }
     return (await resp.json()) as CrawlRunResponse;
+  }
+
+  private async requestAdminJson<T>(
+    path: string,
+    method: 'GET' | 'POST',
+    body?: unknown,
+    adminToken?: string
+  ): Promise<T> {
+    const headers: Record<string, string> = {};
+    const cleanToken = adminToken?.trim();
+    if (cleanToken) {
+      headers['X-Crawl-Token'] = cleanToken;
+    }
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+
+    const resp = await fetch(`${this.baseUrl}${path}`, {
+      method,
+      headers,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    if (!resp.ok) {
+      let detail = resp.statusText;
+      try {
+        const errJson = (await resp.json()) as { detail?: string };
+        if (errJson?.detail) detail = errJson.detail;
+      } catch {
+        // Ignore invalid JSON error bodies
+      }
+      throw new Error(`요청 실패 (${resp.status}): ${detail}`);
+    }
+    return (await resp.json()) as T;
+  }
+
+  async dispatchBulkCrawlWorkflow(
+    request: BulkCrawlDispatchRequest = {},
+    adminToken?: string
+  ): Promise<BulkCrawlDispatchResponse> {
+    return this.requestAdminJson<BulkCrawlDispatchResponse>(
+      '/api/admin/bulk-crawl/dispatch',
+      'POST',
+      request,
+      adminToken
+    );
+  }
+
+  async getBulkCrawlWorkflowStatus(
+    adminToken?: string
+  ): Promise<BulkCrawlStatusResponse> {
+    return this.requestAdminJson<BulkCrawlStatusResponse>(
+      '/api/admin/bulk-crawl/status',
+      'GET',
+      undefined,
+      adminToken
+    );
   }
 
   async askTelegramBot(query: string): Promise<TelegramBotReply> {

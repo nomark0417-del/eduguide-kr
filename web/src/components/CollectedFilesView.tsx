@@ -19,11 +19,13 @@ import {
 } from 'lucide-react';
 import { AGENCIES, getAgencyById, SOURCE_CHANNEL_LABELS } from '../data/agencies';
 import type {
+  BulkCrawlDispatchRequest,
   CrawlBatchSummary,
   CrawlRunRequest,
   FileFormat,
   GuidelineDocument,
   SourceChannel,
+  WorkflowRunSummary,
 } from '../types/guideline';
 import {
   buildBundleHtml,
@@ -52,6 +54,17 @@ interface CollectedFilesViewProps {
   isCrawling?: boolean;
   crawlProgress?: string | null;
   lastCrawlSummary?: string | null;
+  isDispatchingBulkCrawl?: boolean;
+  isRefreshingBulkStatus?: boolean;
+  bulkCrawlMessage?: string | null;
+  bulkCrawlRuns?: WorkflowRunSummary[];
+  bulkActionsUrl?: string;
+  githubDispatchMode?: 'live' | 'unconfigured';
+  onDispatchBulkCrawl?: (
+    request: BulkCrawlDispatchRequest,
+    adminToken: string
+  ) => void;
+  onRefreshBulkCrawlStatus?: (adminToken: string) => void;
   onTriggerCrawl?: (
     request: CrawlRunRequest,
     options?: { adminToken?: string; runAllBatched?: boolean }
@@ -70,6 +83,14 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
   isCrawling = false,
   crawlProgress = null,
   lastCrawlSummary = null,
+  isDispatchingBulkCrawl = false,
+  isRefreshingBulkStatus = false,
+  bulkCrawlMessage = null,
+  bulkCrawlRuns = [],
+  bulkActionsUrl = 'https://github.com/nomark0417-del/eduguide-kr/actions/workflows/daily-bulk-crawl.yml',
+  githubDispatchMode,
+  onDispatchBulkCrawl,
+  onRefreshBulkCrawlStatus,
   onTriggerCrawl,
   onRealtimeCrawl,
   onToggleBookmark,
@@ -114,6 +135,41 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
     }
     setTokenNotice(null);
     onTriggerCrawl(request, { adminToken: trimmed, runAllBatched });
+  };
+
+  const resolveBulkAgencies = (): string => {
+    if (crawlScope === 'all_batched') return 'all';
+    if (crawlScope === 'sample_4') return 'moe,seoul,busan,gyeongnam';
+    return crawlScope.replace(/^agency:/, '');
+  };
+
+  const requireAdminToken = (actionLabel: string): string | null => {
+    const trimmed = adminToken.trim();
+    if (!trimmed) {
+      setTokenNotice(`${actionLabel}을(를) 위해 관리자 토큰(CRAWL_ADMIN_TOKEN)을 입력해 주세요.`);
+      return null;
+    }
+    setTokenNotice(null);
+    return trimmed;
+  };
+
+  const formatWorkflowStatusBadge = (run: WorkflowRunSummary): {
+    label: string;
+    className: string;
+  } => {
+    if (run.status === 'queued') {
+      return { label: '대기 중', className: 'bg-amber-100 text-amber-800' };
+    }
+    if (run.status === 'in_progress') {
+      return { label: '실행 중', className: 'bg-blue-100 text-blue-800' };
+    }
+    if (run.conclusion === 'success') {
+      return { label: '성공 완료', className: 'bg-emerald-100 text-emerald-800' };
+    }
+    return {
+      label: run.conclusion ?? run.status,
+      className: 'bg-rose-100 text-rose-800',
+    };
   };
 
   const handleRunLiveCrawlClick = () => {
@@ -339,7 +395,7 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
               </div>
               <div className="mt-0.5 text-[11px] text-slate-600">
                 {connectionMode === 'api_live'
-                  ? 'Cloudflare Workers 백엔드에 연결됨 · 관리자 토큰 없이 버튼 한 번으로 최신 공개 자료를 즉시 받아올 수 있습니다. (관리자 토큰·Dry-Run은 고급 제어에서 사용)'
+                  ? 'Cloudflare Workers 백엔드에 연결됨 · 관리자 토큰 없이 버튼 한 번으로 최신 공개 자료를 즉시 받아올 수 있습니다. (관리자 토큰·Dry-Run·Python 대량수집은 고급 제어에서 사용)'
                   : 'Cloudflare Workers 백엔드 연결 시 실시간 공개 자료실 수집 및 보안 점검을 여기서 바로 실행할 수 있습니다.'}
               </div>
             </div>
@@ -394,7 +450,7 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
                   onClick={() => setShowAdvanced((v) => !v)}
                   className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
                 >
-                  {showAdvanced ? '관리자 고급 제어 닫기' : '관리자 고급 제어 · Dry-Run'}
+                  {showAdvanced ? '관리자 고급 제어 닫기' : '관리자 고급 제어 · Python 대량수집'}
                 </button>
               )}
 
@@ -436,6 +492,143 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
           {!isCrawling && lastCrawlSummary && (
             <div className="rounded-xl border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-[11px] font-medium text-emerald-900">
               최근 수동 실행 결과: {lastCrawlSummary}
+            </div>
+          )}
+
+          {(showAdvanced || !onRealtimeCrawl) && onDispatchBulkCrawl && (
+            <div className="rounded-xl border border-indigo-200 bg-white/90 p-3 space-y-2.5">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-[#1B365D]">
+                    <Cloud className="h-3.5 w-3.5 text-indigo-600" />
+                    <span>GitHub Actions Python 전체 본문·자치법규 대량수집</span>
+                    {githubDispatchMode === 'unconfigured' && (
+                      <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                        GITHUB_DISPATCH_TOKEN 미설정
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-600">
+                    위에서 선택한 범위(
+                    {crawlScope === 'all_batched'
+                      ? '전국 18개 기관 · 211개 부서 게시판 + 자치법규'
+                      : resolveBulkAgencies()}
+                    ) 기준으로 HWP/HWPX/PDF 본문 파싱과 D1·R2 적재를 GitHub Actions에서 즉시 실행합니다.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={connectionMode !== 'api_live' || isDispatchingBulkCrawl}
+                    onClick={() => {
+                      const token = requireAdminToken('Python 전체 대량수집 실행');
+                      if (!token) return;
+                      onDispatchBulkCrawl(
+                        {
+                          agencies: resolveBulkAgencies(),
+                          maxPages: 5,
+                          maxDocsPerAgency: 60,
+                        },
+                        token
+                      );
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-semibold text-white shadow-xs hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {isDispatchingBulkCrawl ? (
+                      <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Play className="h-3.5 w-3.5" />
+                    )}
+                    <span>
+                      {isDispatchingBulkCrawl
+                        ? '워크플로 요청 중...'
+                        : 'Python 전체 본문·자치법규 수집 실행'}
+                    </span>
+                  </button>
+
+                  {onRefreshBulkCrawlStatus && (
+                    <button
+                      type="button"
+                      disabled={connectionMode !== 'api_live' || isRefreshingBulkStatus}
+                      onClick={() => {
+                        const token = requireAdminToken('워크플로 실행 상태 조회');
+                        if (!token) return;
+                        onRefreshBulkCrawlStatus(token);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${
+                          isRefreshingBulkStatus ? 'animate-spin text-indigo-600' : ''
+                        }`}
+                      />
+                      <span>실행 상태 확인</span>
+                    </button>
+                  )}
+
+                  <a
+                    href={
+                      bulkActionsUrl.startsWith('https://github.com/')
+                        ? bulkActionsUrl
+                        : 'https://github.com/nomark0417-del/eduguide-kr/actions/workflows/daily-bulk-crawl.yml'
+                    }
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                  >
+                    <span>Actions 목록</span>
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                </div>
+              </div>
+
+              {bulkCrawlMessage && (
+                <div className="rounded-lg border border-indigo-100 bg-indigo-50/70 px-3 py-2 text-[11px] font-medium text-indigo-950">
+                  {bulkCrawlMessage}
+                </div>
+              )}
+
+              {bulkCrawlRuns.length > 0 && (
+                <div className="space-y-1.5">
+                  {bulkCrawlRuns.slice(0, 3).map((run) => {
+                    const badge = formatWorkflowStatusBadge(run);
+                    return (
+                      <div
+                        key={run.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/80 px-3 py-1.5 text-[11px]"
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-slate-800">
+                            워크플로 #{run.runNumber || run.id}
+                          </span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${badge.className}`}
+                          >
+                            {badge.label}
+                          </span>
+                          <span className="text-slate-500">
+                            {run.event} · {run.updatedAt ? run.updatedAt.replace('T', ' ').slice(0, 16) : ''}
+                          </span>
+                        </div>
+                        <a
+                          href={
+                            run.htmlUrl.startsWith('https://github.com/')
+                              ? run.htmlUrl
+                              : bulkActionsUrl
+                          }
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-semibold text-indigo-700 hover:underline"
+                        >
+                          <span>실행 로그 보기</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
         </div>

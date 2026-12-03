@@ -1,6 +1,7 @@
 import { AGENCIES } from '../../web/src/data/agencies';
 import { MOCK_LAW_BUNDLES } from '../../web/src/data/mockLaws';
 import type {
+  BulkCrawlDispatchRequest,
   CrawlBatchSummary,
   CrawlRunRequest,
   EducationOrdinance,
@@ -36,6 +37,8 @@ import {
 import {
   askGeminiRag,
   buildSignedUrlResponse,
+  dispatchGithubBulkCrawl,
+  fetchGithubBulkCrawlStatus,
   fetchLawServiceProxy,
   handleTelegramWebhook,
   searchLawsProxy,
@@ -44,6 +47,7 @@ import {
 
 export type WorkerEnv = Env & {
   FILES_BUCKET?: R2Bucket;
+  GITHUB_DISPATCH_TOKEN?: string;
 };
 
 const UPSTREAM_PROXY_TIMEOUT_MS = 7000;
@@ -188,6 +192,9 @@ async function handleApiRequest(
         geminiFileSearch: hasText(env.GEMINI_API_KEY) ? 'live' : 'local_fallback',
         lawApi: hasText(env.LAW_API_OC) ? 'live' : 'seed_fallback',
         telegram: hasText(env.TELEGRAM_BOT_TOKEN) ? 'live' : 'dry_run',
+        githubDispatch: hasText(env.GITHUB_DISPATCH_TOKEN)
+          ? 'live'
+          : 'unconfigured',
       },
     });
   }
@@ -854,6 +861,47 @@ async function handleApiRequest(
         500
       );
     }
+  }
+
+  if (path === '/api/admin/bulk-crawl/dispatch' && method === 'POST') {
+    const tokenOk = await timingSafeVerify(
+      request.headers.get('X-Crawl-Token'),
+      env.CRAWL_ADMIN_TOKEN
+    );
+    if (!tokenOk) {
+      return jsonResponse({ detail: '유효하지 않은 수집 실행 토큰입니다.' }, 403);
+    }
+
+    const rawText = await request.text();
+    let dispatchBody: BulkCrawlDispatchRequest = {};
+    if (rawText.trim()) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        return jsonResponse({ detail: '잘못된 JSON 요청 본문입니다.' }, 400);
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return jsonResponse({ detail: '요청 본문은 JSON 객체여야 합니다.' }, 400);
+      }
+      dispatchBody = parsed as BulkCrawlDispatchRequest;
+    }
+
+    const result = await dispatchGithubBulkCrawl(env, dispatchBody);
+    return jsonResponse(result.body, result.status);
+  }
+
+  if (path === '/api/admin/bulk-crawl/status' && method === 'GET') {
+    const tokenOk = await timingSafeVerify(
+      request.headers.get('X-Crawl-Token'),
+      env.CRAWL_ADMIN_TOKEN
+    );
+    if (!tokenOk) {
+      return jsonResponse({ detail: '유효하지 않은 수집 실행 토큰입니다.' }, 403);
+    }
+
+    const result = await fetchGithubBulkCrawlStatus(env);
+    return jsonResponse(result.body, result.status);
   }
 
   const fileUploadMatch = path.match(/^\/api\/admin\/files\/([^/]+)$/);

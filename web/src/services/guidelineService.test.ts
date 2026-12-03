@@ -276,4 +276,59 @@ describe('ApiGuidelineService', () => {
     expect(calledUrl).toContain('agencyId=seoul');
     expect(calledUrl).toContain('limit=30');
   });
+
+  it('dispatches GitHub Actions bulk crawl and reads workflow status with X-Crawl-Token', async () => {
+    const mockService = new MockGuidelineService();
+    expect(await mockService.dispatchBulkCrawlWorkflow({ agencies: 'all' }, 'tok')).toBeNull();
+    expect(await mockService.getBulkCrawlWorkflowStatus('tok')).toBeNull();
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/admin/bulk-crawl/dispatch') && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            dispatched: true,
+            repo: 'nomark0417-del/eduguide-kr',
+            workflowFile: 'daily-bulk-crawl.yml',
+            ref: 'main',
+            inputs: {
+              agencies: 'all',
+              max_pages: '5',
+              max_docs_per_agency: '60',
+            },
+            actionsUrl:
+              'https://github.com/nomark0417-del/eduguide-kr/actions/workflows/daily-bulk-crawl.yml',
+            message: 'dispatched',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/api/admin/bulk-crawl/status')) {
+        return new Response(
+          JSON.stringify({
+            detail: '유효하지 않은 수집 실행 토큰입니다.',
+          }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    vi.stubGlobal('fetch', fetchMock);
+    const service = new ApiGuidelineService('http://127.0.0.1:8787');
+    const dispatched = await service.dispatchBulkCrawlWorkflow(
+      { agencies: 'all', maxPages: 5, maxDocsPerAgency: 60 },
+      'crawl-secret-ok'
+    );
+    expect(dispatched?.dispatched).toBe(true);
+    expect(dispatched?.workflowFile).toBe('daily-bulk-crawl.yml');
+
+    const dispatchInit = fetchMock.mock.calls[0]?.[1];
+    expect(new Headers(dispatchInit?.headers).get('X-Crawl-Token')).toBe('crawl-secret-ok');
+
+    await expect(service.getBulkCrawlWorkflowStatus('bad-token')).rejects.toThrow(
+      '유효하지 않은 수집 실행 토큰입니다.'
+    );
+  });
 });
