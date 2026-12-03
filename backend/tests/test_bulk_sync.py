@@ -5,9 +5,11 @@ from app.cli.bulk_sync_d1 import (
     _sanitize_utf8,
     build_guideline_document_from_bytes,
     parse_args,
+    run_bulk_sync,
 )
 from app.crawlers.portal_crawler import (
     DiscoveredGuidelineFile,
+    PortalCrawler,
     build_paginated_board_url,
     extract_post_links_from_html,
 )
@@ -166,3 +168,203 @@ def test_seed_catalog_covers_all_18_agencies_with_expanded_department_boards():
             assert_public_url(url)
             assert url in BOARD_LABEL_MAP and BOARD_LABEL_MAP[url]
     assert total_boards >= 200
+
+
+def test_discover_agency_files_crawls_all_13_boards_fairly_and_concurrently():
+    import asyncio
+    from urllib.parse import parse_qs, urlparse
+    import httpx
+    from app.data.seed_catalog import AGENCIES
+
+    moe_boards = next(a["boardUrls"] for a in AGENCIES if a["id"] == "moe")
+    assert len(moe_boards) == 13
+
+    active_fetches = 0
+    peak_concurrency = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal active_fetches, peak_concurrency
+        active_fetches += 1
+        peak_concurrency = max(peak_concurrency, active_fetches)
+        try:
+            await asyncio.sleep(0.02)
+            qs = parse_qs(urlparse(str(request.url)).query)
+            board_id = (qs.get("boardID") or ["0"])[0]
+            links = "\n".join(
+                f'<a href="/upload/doc_{board_id}_{i}.pdf">부서자료_{board_id}_{i}.pdf</a>'
+                for i in range(1, 9)
+            )
+            return httpx.Response(200, text=f"<html><body>{links}</body></html>")
+        finally:
+            active_fetches -= 1
+
+    async def _run():
+        crawler = PortalCrawler(timeout_seconds=5.0, transport=httpx.MockTransport(handler))
+        items, blocked, errs = await crawler.discover_agency_files(
+            agency_ids=["moe"],
+            max_docs_per_agency=60,
+            max_pages_per_board=1,
+            board_concurrency=4,
+        )
+        return items, blocked, errs
+
+    items, blocked, errs = asyncio.run(_run())
+    assert blocked == []
+    assert errs == []
+    assert len(items) == 60
+    represented_boards = {item.board_url for item in items}
+    assert len(represented_boards) == 13
+    assert peak_concurrency >= 2
+
+
+def test_download_file_with_meta_reuses_shared_client_and_parses_hwpx():
+    import asyncio
+    import httpx
+
+    hwpx_bytes = _make_sample_hwpx_bytes("공유 클라이언트 병렬 다운로드 테스트")
+    seen_referers = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_referers.append(request.headers.get("referer"))
+        return httpx.Response(
+            200,
+            content=hwpx_bytes,
+            headers={"Content-Disposition": 'attachment; filename="test_doc.hwpx"'},
+        )
+
+    async def _run():
+        crawler = PortalCrawler(timeout_seconds=5.0)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as shared:
+            return await crawler.download_file_with_meta(
+                "https://www.moe.go.kr/upload/doc1.hwpx",
+                referer="https://www.moe.go.kr/boardCnts/listRenew.do?boardID=316",
+                client=shared,
+            )
+
+    raw, sha_short, detected_name, detected_fmt = asyncio.run(_run())
+    assert raw == hwpx_bytes
+    assert len(sha_short) == 8
+    assert detected_name == "test_doc.hwpx"
+    assert detected_fmt == "hwpx"
+    assert seen_referers == ["https://www.moe.go.kr/boardCnts/listRenew.do?boardID=316"]
+
+
+def test_run_bulk_sync_parallelizes_downloads_and_skips_existing_fulltext(monkeypatch):
+    import asyncio
+    import httpx
+
+    hwpx_bytes = _make_sample_hwpx_bytes("병렬 추출 테스트 지침")
+    existing_url = "https://www.moe.go.kr/upload/already_done.hwpx"
+    discovered_items = [
+        DiscoveredGuidelineFile(
+            agency_id="moe",
+            board_url="https://www.moe.go.kr/boardCnts/listRenew.do?boardID=316",
+            board_name="교육부 공개 자료실",
+            title="이미 추출된 문서",
+            file_url=existing_url,
+            file_format="hwpx",
+            file_name="already_done.hwpx",
+        ),
+        *[
+            DiscoveredGuidelineFile(
+                agency_id="moe",
+                board_url="https://www.moe.go.kr/boardCnts/listRenew.do?boardID=316",
+                board_name="교육부 공개 자료실",
+                title=f"신규 문서 {idx}",
+                file_url=f"https://www.moe.go.kr/upload/new_{idx}.hwpx",
+                file_format="hwpx",
+                file_name=f"new_{idx}.hwpx",
+            )
+            for idx in range(1, 7)
+        ],
+    ]
+
+    downloaded_urls = []
+    active_downloads = 0
+    peak_downloads = 0
+    upserted_batches = []
+
+    async def fake_discover(self, **kwargs):
+        return discovered_items, [], []
+
+    async def fake_download(
+        self,
+        file_url: str,
+        fallback_format: str = "",
+        max_file_bytes: int = 25 * 1024 * 1024,
+        referer: str = "",
+        client=None,
+    ):
+        nonlocal active_downloads, peak_downloads
+        downloaded_urls.append(file_url)
+        active_downloads += 1
+        peak_downloads = max(peak_downloads, active_downloads)
+        try:
+            await asyncio.sleep(0.03)
+            idx_suffix = file_url.rsplit("_", 1)[-1].split(".")[0]
+            return hwpx_bytes, f"sha000{idx_suffix}", f"new_{idx_suffix}.hwpx", "hwpx"
+        finally:
+            active_downloads -= 1
+
+    async def fake_fetch_ordinances(**kwargs):
+        return []
+
+    def worker_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/health":
+            return httpx.Response(200, json={"status": "ok", "modes": {"r2": "unconfigured"}})
+        if path == "/api/guidelines":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "agencyId": "moe",
+                        "sourceUrl": existing_url,
+                        "extractionEngine": "hwpx-xml-linux",
+                        "gcsPath": "d1://eduguide-db/python-bulk/existing",
+                    }
+                ],
+            )
+        if path == "/api/admin/guidelines/bulk-upsert":
+            import json
+
+            payload = json.loads(request.content.decode("utf-8"))
+            upserted_batches.append(len(payload.get("documents", [])))
+            return httpx.Response(
+                200,
+                json={"upserted": len(payload.get("documents", [])), "supersededCount": 0, "rejected": [], "totalDocs": 7},
+            )
+        return httpx.Response(404, json={"detail": "not found"})
+
+    monkeypatch.setenv("CRAWL_ADMIN_TOKEN", "test-secret")
+    monkeypatch.setattr(PortalCrawler, "discover_agency_files", fake_discover)
+    monkeypatch.setattr(PortalCrawler, "download_file_with_meta", fake_download)
+    monkeypatch.setattr("app.cli.bulk_sync_d1.fetch_education_ordinances", fake_fetch_ordinances)
+
+    real_async_client = httpx.AsyncClient
+
+    def patched_async_client(*args, **kwargs):
+        if "transport" not in kwargs and "timeout" in kwargs:
+            kwargs["transport"] = httpx.MockTransport(worker_handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr("app.cli.bulk_sync_d1.httpx.AsyncClient", patched_async_client)
+
+    rc = asyncio.run(
+        run_bulk_sync(
+            worker_url="https://worker.test",
+            agencies_arg="moe",
+            max_pages=1,
+            max_docs_per_agency=60,
+            max_file_mb=25,
+            batch_size=3,
+            delay=0.0,
+            dry_run=False,
+            download_concurrency=4,
+        )
+    )
+    assert rc == 0
+    assert existing_url not in downloaded_urls
+    assert len(downloaded_urls) == 6
+    assert peak_downloads >= 2
+    assert sum(upserted_batches) == 6

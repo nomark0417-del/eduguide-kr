@@ -1,6 +1,8 @@
 import argparse
 import asyncio
+import contextlib
 import datetime as dt
+import inspect
 import os
 import re
 import sys
@@ -365,6 +367,9 @@ async def run_bulk_sync(
     backfill_r2: bool = False,
     force_reextract: bool = False,
     sync_ordinances: bool = True,
+    download_concurrency: int = 8,
+    agency_concurrency: int = 8,
+    board_concurrency: int = 3,
 ) -> int:
     base_url = worker_url.rstrip("/")
     admin_token = os.environ.get("CRAWL_ADMIN_TOKEN", "").strip()
@@ -447,6 +452,15 @@ async def run_bulk_sync(
             print(f"[경고] 원격 기존 문서 목록 조회 실패(계속 진행): {exc}", flush=True)
 
     crawler = PortalCrawler(timeout_seconds=15.0)
+    ordinance_task: Optional[asyncio.Task[List[EducationOrdinance]]] = None
+    if sync_ordinances and not dry_run:
+        ordinance_task = asyncio.create_task(
+            fetch_education_ordinances(
+                agency_ids=target_agency_ids,
+                max_pages=1,
+                page_size=50,
+            )
+        )
 
     def _on_agency_done(aid: str, count: int, err_count: int) -> None:
         print(
@@ -454,12 +468,25 @@ async def run_bulk_sync(
             flush=True,
         )
 
+    discover_kwargs: Dict[str, Any] = {
+        "agency_ids": target_agency_ids,
+        "max_docs_per_agency": max_docs_per_agency,
+        "max_pages_per_board": max_pages,
+        "delay_seconds": delay,
+        "on_agency_done": _on_agency_done,
+    }
+    discover_sig = inspect.signature(crawler.discover_agency_files).parameters
+    if "agency_concurrency" in discover_sig or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in discover_sig.values()
+    ):
+        discover_kwargs["agency_concurrency"] = max(1, min(18, agency_concurrency))
+    if "board_concurrency" in discover_sig or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in discover_sig.values()
+    ):
+        discover_kwargs["board_concurrency"] = max(1, min(6, board_concurrency))
+
     discovered, blocked_urls, crawl_errors = await crawler.discover_agency_files(
-        agency_ids=target_agency_ids,
-        max_docs_per_agency=max_docs_per_agency,
-        max_pages_per_board=max_pages,
-        delay_seconds=delay,
-        on_agency_done=_on_agency_done,
+        **discover_kwargs
     )
 
     if not dry_run and upgrade_metadata_only and metadata_only_docs:
@@ -514,6 +541,8 @@ async def run_bulk_sync(
         print(f"  - {aid}: 발견 {per_agency_disc.get(aid, 0)}건", flush=True)
 
     if dry_run:
+        if ordinance_task is not None and not ordinance_task.done():
+            ordinance_task.cancel()
         return 0
 
     max_file_bytes = max(1, max_file_mb) * 1024 * 1024
@@ -525,7 +554,8 @@ async def run_bulk_sync(
     download_errors = 0
     extracted_count = 0
 
-    for idx, item in enumerate(discovered, start=1):
+    pending_downloads: List[Tuple[int, DiscoveredGuidelineFile, Optional[str]]] = []
+    for item in discovered:
         existing_meta = existing_by_url.get(item.file_url)
         existing_id: Optional[str] = None
         if existing_meta:
@@ -537,47 +567,91 @@ async def run_bulk_sync(
                 continue
             existing_id = existing_meta["id"]
             upgraded_candidates += 1
+        pending_downloads.append((len(pending_downloads) + 1, item, existing_id))
 
-        try:
-            raw_bytes, sha_short, detected_name, detected_fmt = (
-                await crawler.download_file_with_meta(
-                    item.file_url,
-                    fallback_format=item.file_format,
-                    max_file_bytes=max_file_bytes,
-                    referer=item.board_url,
+    if pending_downloads:
+        effective_concurrency = max(1, min(16, download_concurrency))
+        dl_sem = asyncio.Semaphore(effective_concurrency)
+        dl_sig = inspect.signature(crawler.download_file_with_meta).parameters
+        supports_shared_client = "client" in dl_sig or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in dl_sig.values()
+        )
+        client_cm = (
+            crawler._build_async_client(
+                timeout=httpx.Timeout(30.0, connect=8.0),
+                max_connections=max(16, effective_concurrency * 2),
+            )
+            if hasattr(crawler, "_build_async_client") and supports_shared_client
+            else contextlib.nullcontext(None)
+        )
+
+        async def _download_and_extract(
+            shared_client: Optional[httpx.AsyncClient],
+            seq_idx: int,
+            item: DiscoveredGuidelineFile,
+            existing_id: Optional[str],
+        ) -> Tuple[str, Optional[GuidelineDocument], Optional[bytes]]:
+            async with dl_sem:
+                dl_kwargs: Dict[str, Any] = {
+                    "fallback_format": item.file_format,
+                    "max_file_bytes": max_file_bytes,
+                    "referer": item.board_url,
+                }
+                if supports_shared_client and shared_client is not None:
+                    dl_kwargs["client"] = shared_client
+                try:
+                    raw_bytes, sha_short, detected_name, detected_fmt = (
+                        await crawler.download_file_with_meta(
+                            item.file_url,
+                            **dl_kwargs,
+                        )
+                    )
+                except Exception as exc:
+                    print(
+                        f"  [다운로드 실패 {seq_idx}/{len(pending_downloads)}] {item.agency_id} {item.title[:30]} -> {exc}",
+                        flush=True,
+                    )
+                    return "error", None, None
+
+                if not detected_fmt or detected_fmt.lower().lstrip(".") not in {"hwpx", "hwp", "pdf"}:
+                    return "unsupported", None, None
+
+                doc = await asyncio.to_thread(
+                    build_guideline_document_from_bytes,
+                    item=item,
+                    raw_bytes=raw_bytes,
+                    sha_short=sha_short,
+                    detected_name=detected_name,
+                    detected_fmt=detected_fmt,
+                    existing_id=existing_id,
+                )
+                mode_tag = "보강" if existing_id else "신규"
+                print(
+                    f"  [추출 {seq_idx}/{len(pending_downloads)}] [{mode_tag}] {doc.agency_id} · {doc.file_name[:35]} "
+                    f"({doc.file_format.upper()}, {doc.page_count}p, engine={doc.extraction_engine}, sections={len(doc.sections)})",
+                    flush=True,
+                )
+                return "ok", doc, (raw_bytes if r2_enabled else None)
+
+        async with client_cm as shared_dl_client:
+            task_results = await asyncio.gather(
+                *(
+                    _download_and_extract(shared_dl_client, seq_idx, item, existing_id)
+                    for seq_idx, item, existing_id in pending_downloads
                 )
             )
-        except Exception as exc:
-            download_errors += 1
-            print(
-                f"  [다운로드 실패 {idx}/{len(discovered)}] {item.agency_id} {item.title[:30]} -> {exc}",
-                flush=True,
-            )
-            continue
 
-        if not detected_fmt or detected_fmt.lower().lstrip(".") not in {"hwpx", "hwp", "pdf"}:
-            skipped_unsupported += 1
-            continue
-
-        doc = build_guideline_document_from_bytes(
-            item=item,
-            raw_bytes=raw_bytes,
-            sha_short=sha_short,
-            detected_name=detected_name,
-            detected_fmt=detected_fmt,
-            existing_id=existing_id,
-        )
-        if doc.text_extracted:
-            extracted_count += 1
-        prepared_docs.append(doc)
-        if r2_enabled:
-            prepared_raw_bytes[doc.id] = (raw_bytes, doc.file_format)
-        mode_tag = "보강" if existing_id else "신규"
-        print(
-            f"  [추출 {idx}/{len(discovered)}] [{mode_tag}] {doc.agency_id} · {doc.file_name[:35]} "
-            f"({doc.file_format.upper()}, {doc.page_count}p, engine={doc.extraction_engine}, sections={len(doc.sections)})",
-            flush=True,
-        )
+        for status_tag, doc, raw_bytes in task_results:
+            if status_tag == "error":
+                download_errors += 1
+            elif status_tag == "unsupported":
+                skipped_unsupported += 1
+            elif doc is not None:
+                if doc.text_extracted:
+                    extracted_count += 1
+                prepared_docs.append(doc)
+                if r2_enabled and raw_bytes is not None:
+                    prepared_raw_bytes[doc.id] = (raw_bytes, doc.file_format)
 
     total_upserted = 0
     total_superseded = 0
@@ -632,6 +706,9 @@ async def run_bulk_sync(
                         file=sys.stderr,
                         flush=True,
                     )
+                    if ordinance_task is not None and not ordinance_task.done():
+                        ordinance_task.cancel()
+                        await asyncio.gather(ordinance_task, return_exceptions=True)
                     return 1
                 res_json = resp.json()
                 total_upserted += int(res_json.get("upserted", 0))
@@ -645,10 +722,22 @@ async def run_bulk_sync(
                 )
 
             if r2_enabled and prepared_raw_bytes:
-                for doc_id, (raw_bytes, fmt) in prepared_raw_bytes.items():
-                    ok, err_detail = await _upload_binary_to_r2(
-                        client, base_url, admin_token, doc_id, raw_bytes, fmt
+                r2_sem = asyncio.Semaphore(6)
+
+                async def _upload_one(doc_id: str, raw_bytes: bytes, fmt: str) -> Tuple[str, bool, str]:
+                    async with r2_sem:
+                        ok, err_detail = await _upload_binary_to_r2(
+                            client, base_url, admin_token, doc_id, raw_bytes, fmt
+                        )
+                        return doc_id, ok, err_detail
+
+                upload_results = await asyncio.gather(
+                    *(
+                        _upload_one(doc_id, raw_bytes, fmt)
+                        for doc_id, (raw_bytes, fmt) in prepared_raw_bytes.items()
                     )
+                )
+                for doc_id, ok, err_detail in upload_results:
                     if ok:
                         r2_uploaded_count += 1
                         uploaded_r2_ids.add(doc_id)
@@ -723,13 +812,9 @@ async def run_bulk_sync(
 
     ordinance_upserted = 0
     ordinance_rejected = 0
-    if sync_ordinances and not dry_run:
+    if ordinance_task is not None:
         try:
-            collected_ords = await fetch_education_ordinances(
-                agency_ids=target_agency_ids,
-                max_pages=1,
-                page_size=50,
-            )
+            collected_ords = await ordinance_task
             if collected_ords:
                 async with httpx.AsyncClient(timeout=60.0) as ord_client:
                     ordinance_upserted, ordinance_rejected = await sync_ordinances_to_worker(
@@ -809,6 +894,24 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="이미 본문 추출이 완료된 문서도 최신 파서로 강제 재추출해 덮어씁니다.",
     )
+    parser.add_argument(
+        "--download-concurrency",
+        type=int,
+        default=8,
+        help="첨부 다운로드·본문 추출 동시 작업 수 (기본 8)",
+    )
+    parser.add_argument(
+        "--agency-concurrency",
+        type=int,
+        default=8,
+        help="동시 탐색 교육청 기관 수 (기본 8)",
+    )
+    parser.add_argument(
+        "--board-concurrency",
+        type=int,
+        default=3,
+        help="기관당 동시 탐색 부서 게시판 수 (기본 3)",
+    )
     return parser.parse_args(argv)
 
 
@@ -829,6 +932,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             backfill_r2=args.backfill_r2,
             force_reextract=args.force_reextract,
             sync_ordinances=args.sync_ordinances,
+            download_concurrency=args.download_concurrency,
+            agency_concurrency=args.agency_concurrency,
+            board_concurrency=args.board_concurrency,
         )
     )
 

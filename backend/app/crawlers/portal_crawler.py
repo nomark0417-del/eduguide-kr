@@ -9,7 +9,7 @@ import ssl
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Sequence
 from urllib.parse import parse_qs, unquote_plus, urlencode, urljoin, urlparse, urlunparse
 
 import certifi
@@ -774,7 +774,7 @@ RETRYABLE_SESSION_STATUS_CODES = {400, 500, 502, 503, 504}
 async def fetch_with_session_retry(
     client: httpx.AsyncClient,
     url: str,
-    max_retries: int = 2,
+    max_retries: int = 1,
 ) -> httpx.Response:
     """Retry transient 400/5xx responses after clearing sticky session cookies (e.g., bad LB nodes)."""
     resp = await client.get(url)
@@ -787,11 +787,205 @@ async def fetch_with_session_retry(
     return resp
 
 
+def _build_crawler_timeout(read_timeout: float) -> httpx.Timeout:
+    """Fail fast on dead TCP sockets while keeping sufficient read tolerance."""
+    return httpx.Timeout(
+        timeout=read_timeout,
+        connect=min(6.0, read_timeout),
+        read=read_timeout,
+        write=min(10.0, read_timeout),
+        pool=min(10.0, read_timeout),
+    )
+
+
+def _round_robin_merge(
+    per_board_items: Sequence[Sequence[DiscoveredGuidelineFile]],
+    limit: int,
+) -> List[DiscoveredGuidelineFile]:
+    """Interleave items across every department board up to `limit` without starving tail boards."""
+    if limit <= 0 or not per_board_items:
+        return []
+    merged: List[DiscoveredGuidelineFile] = []
+    seen_urls: set[str] = set()
+    max_len = max((len(items) for items in per_board_items), default=0)
+    for row_idx in range(max_len):
+        for board_items in per_board_items:
+            if row_idx >= len(board_items):
+                continue
+            item = board_items[row_idx]
+            if item.file_url in seen_urls:
+                continue
+            seen_urls.add(item.file_url)
+            merged.append(item)
+            if len(merged) >= limit:
+                return merged
+    return merged
+
+
 class PortalCrawler:
     """Async public education board crawler with strict public-host allowlist enforcement."""
 
-    def __init__(self, timeout_seconds: float = 15.0) -> None:
+    def __init__(
+        self,
+        timeout_seconds: float = 15.0,
+        transport: Optional[httpx.AsyncBaseTransport] = None,
+    ) -> None:
         self.timeout_seconds = timeout_seconds
+        self.transport = transport
+
+    def _build_async_client(
+        self,
+        *,
+        timeout: Optional[httpx.Timeout] = None,
+        headers: Optional[dict[str, str]] = None,
+        max_connections: int = 20,
+    ) -> httpx.AsyncClient:
+        client_kwargs: dict = {
+            "timeout": timeout or _build_crawler_timeout(self.timeout_seconds),
+            "follow_redirects": True,
+            "limits": httpx.Limits(
+                max_connections=max_connections,
+                max_keepalive_connections=min(10, max_connections),
+            ),
+            "headers": headers or {"User-Agent": CRAWLER_USER_AGENT},
+        }
+        if self.transport is not None:
+            client_kwargs["transport"] = self.transport
+        else:
+            client_kwargs["verify"] = build_crawler_ssl_context()
+        return httpx.AsyncClient(**client_kwargs)
+
+    async def _fetch_detail_attachments(
+        self,
+        client: httpx.AsyncClient,
+        detail_sem: asyncio.Semaphore,
+        agency_id: str,
+        board_name: str,
+        post_url: str,
+        post_title: str,
+        per_post_limit: int,
+        delay_seconds: float,
+    ) -> tuple[List[DiscoveredGuidelineFile], Optional[str]]:
+        async with detail_sem:
+            if delay_seconds > 0:
+                await asyncio.sleep(min(delay_seconds, 0.1))
+            try:
+                detail_resp = await fetch_with_session_retry(client, post_url)
+                detail_resp.raise_for_status()
+                items = extract_attachment_links_from_detail_html(
+                    html=detail_resp.text,
+                    base_url=post_url,
+                    agency_id=agency_id,
+                    board_name=board_name,
+                    post_title=post_title,
+                    limit=per_post_limit,
+                )
+                return items, None
+            except Exception as exc:
+                return [], f"{agency_id} 상세({post_url}): {exc}"
+
+    async def _crawl_single_board(
+        self,
+        client: httpx.AsyncClient,
+        agency_id: str,
+        agency_name: str,
+        board_idx: int,
+        board_url: str,
+        total_pages: int,
+        per_board_cap: int,
+        delay_seconds: float,
+        board_sem: asyncio.Semaphore,
+    ) -> tuple[int, List[DiscoveredGuidelineFile], List[str], List[str]]:
+        async with board_sem:
+            try:
+                safe_board = assert_public_url(board_url)
+            except SecurityPolicyError as exc:
+                return board_idx, [], [f"{board_url} ({exc})"], []
+
+            board_name = BOARD_LABEL_MAP.get(board_url, f"{agency_name} 공개 자료실")
+            board_items: List[DiscoveredGuidelineFile] = []
+            board_errors: List[str] = []
+            seen_post_urls: set[str] = set()
+            seen_file_urls: set[str] = set()
+            max_files_per_post = 3
+            detail_sem = asyncio.Semaphore(3)
+
+            for page_num in range(1, total_pages + 1):
+                if len(board_items) >= per_board_cap:
+                    break
+                page_url = build_paginated_board_url(safe_board, page_num)
+                if delay_seconds > 0 and page_num > 1:
+                    await asyncio.sleep(min(delay_seconds, 0.15))
+                try:
+                    resp = await fetch_with_session_retry(client, page_url)
+                    resp.raise_for_status()
+                except Exception as exc:
+                    board_errors.append(f"{agency_id} ({page_url}): {exc}")
+                    break
+
+                found_new_on_page = False
+                direct_limit = per_board_cap - len(board_items)
+                direct_items = extract_links_from_html(
+                    html=resp.text,
+                    base_url=page_url,
+                    agency_id=agency_id,
+                    board_name=board_name,
+                    limit=direct_limit,
+                )
+                for item in direct_items:
+                    if is_site_chrome_noise(f"{item.title} {item.file_name} {item.file_url}"):
+                        continue
+                    if item.file_url not in seen_file_urls and len(board_items) < per_board_cap:
+                        seen_file_urls.add(item.file_url)
+                        board_items.append(item)
+                        found_new_on_page = True
+
+                remaining = per_board_cap - len(board_items)
+                if remaining > 0:
+                    post_candidate_limit = min(max(remaining * 2, 8), 16)
+                    post_links = extract_post_links_from_html(
+                        html=resp.text,
+                        base_url=page_url,
+                        limit=post_candidate_limit,
+                    )
+                    new_posts = [
+                        (u, t) for (u, t) in post_links if u not in seen_post_urls
+                    ][:post_candidate_limit]
+                    for post_url, _ in new_posts:
+                        seen_post_urls.add(post_url)
+                    if new_posts:
+                        found_new_on_page = True
+                        per_post_limit = min(max_files_per_post, remaining)
+                        detail_results = await asyncio.gather(
+                            *(
+                                self._fetch_detail_attachments(
+                                    client=client,
+                                    detail_sem=detail_sem,
+                                    agency_id=agency_id,
+                                    board_name=board_name,
+                                    post_url=post_url,
+                                    post_title=post_title,
+                                    per_post_limit=per_post_limit,
+                                    delay_seconds=delay_seconds,
+                                )
+                                for post_url, post_title in new_posts
+                            )
+                        )
+                        for detail_items, detail_err in detail_results:
+                            if detail_err:
+                                board_errors.append(detail_err)
+                            for item in detail_items:
+                                if (
+                                    item.file_url not in seen_file_urls
+                                    and len(board_items) < per_board_cap
+                                ):
+                                    seen_file_urls.add(item.file_url)
+                                    board_items.append(item)
+
+                if not found_new_on_page:
+                    break
+
+            return board_idx, board_items, [], board_errors
 
     async def discover_agency_files(
         self,
@@ -800,6 +994,8 @@ class PortalCrawler:
         max_pages_per_board: int = 1,
         delay_seconds: float = 0.0,
         on_agency_done: Optional[Callable[[str, int, int], None]] = None,
+        agency_concurrency: int = 8,
+        board_concurrency: int = 3,
     ) -> tuple[List[DiscoveredGuidelineFile], List[str], List[str]]:
         targets = [
             a for a in AGENCIES if not agency_ids or a["id"] in agency_ids
@@ -808,149 +1004,50 @@ class PortalCrawler:
         blocked_urls: List[str] = []
         errors: List[str] = []
         total_pages = max(1, max_pages_per_board)
-        ssl_ctx = build_crawler_ssl_context()
-        semaphore = asyncio.Semaphore(4)
+        semaphore = asyncio.Semaphore(max(1, agency_concurrency))
 
         async def _crawl_single_agency(
             agency: dict,
         ) -> tuple[List[DiscoveredGuidelineFile], List[str], List[str]]:
             async with semaphore:
-                agency_items: List[DiscoveredGuidelineFile] = []
-                agency_blocked: List[str] = []
-                agency_errors: List[str] = []
-                seen_file_urls: set[str] = set()
+                board_urls = agency.get("boardUrls", [])
+                if not board_urls:
+                    if on_agency_done is not None:
+                        on_agency_done(agency["id"], 0, 0)
+                    return [], [], []
 
-                async with httpx.AsyncClient(
-                    timeout=self.timeout_seconds,
-                    follow_redirects=True,
-                    verify=ssl_ctx,
-                    headers={"User-Agent": CRAWLER_USER_AGENT},
+                board_quota = max(
+                    3, math.ceil(max_docs_per_agency / max(1, len(board_urls)))
+                )
+                per_board_cap = min(max_docs_per_agency, board_quota + 3)
+                board_sem = asyncio.Semaphore(max(1, board_concurrency))
+
+                async with self._build_async_client(
+                    max_connections=max(12, board_concurrency * 4),
                 ) as client:
-                    board_urls = agency.get("boardUrls", [])
-                    board_quota = max(
-                        3, math.ceil(max_docs_per_agency / max(1, len(board_urls)))
-                    )
-                    max_files_per_post = 3
-
-                    for board_idx, board_url in enumerate(board_urls):
-                        if len(agency_items) >= max_docs_per_agency:
-                            break
-                        remaining_boards = max(1, len(board_urls) - board_idx)
-                        remaining_agency = max_docs_per_agency - len(agency_items)
-                        cur_board_cap = min(
-                            remaining_agency,
-                            max(board_quota, math.ceil(remaining_agency / remaining_boards)),
+                    board_results = await asyncio.gather(
+                        *(
+                            self._crawl_single_board(
+                                client=client,
+                                agency_id=str(agency["id"]),
+                                agency_name=str(agency["name"]),
+                                board_idx=idx,
+                                board_url=board_url,
+                                total_pages=total_pages,
+                                per_board_cap=per_board_cap,
+                                delay_seconds=delay_seconds,
+                                board_sem=board_sem,
+                            )
+                            for idx, board_url in enumerate(board_urls)
                         )
-                        board_collected = 0
+                    )
 
-                        try:
-                            safe_board = assert_public_url(board_url)
-                        except SecurityPolicyError as exc:
-                            agency_blocked.append(f"{board_url} ({exc})")
-                            continue
+                board_results_sorted = sorted(board_results, key=lambda r: r[0])
+                per_board_items = [r[1] for r in board_results_sorted]
+                agency_blocked = [u for r in board_results_sorted for u in r[2]]
+                agency_errors = [e for r in board_results_sorted for e in r[3]]
 
-                        board_name = BOARD_LABEL_MAP.get(board_url, f"{agency['name']} 공개 자료실")
-                        seen_post_urls: set[str] = set()
-
-                        for page_num in range(1, total_pages + 1):
-                            if (
-                                len(agency_items) >= max_docs_per_agency
-                                or board_collected >= cur_board_cap
-                            ):
-                                break
-                            page_url = build_paginated_board_url(safe_board, page_num)
-                            if delay_seconds > 0 and page_num > 1:
-                                await asyncio.sleep(delay_seconds)
-                            try:
-                                resp = await fetch_with_session_retry(client, page_url)
-                                resp.raise_for_status()
-                            except Exception as exc:
-                                agency_errors.append(f"{agency['id']} ({page_url}): {exc}")
-                                break
-
-                            found_new_on_page = False
-                            direct_limit = min(
-                                cur_board_cap - board_collected,
-                                max_docs_per_agency - len(agency_items),
-                            )
-                            direct_items = extract_links_from_html(
-                                html=resp.text,
-                                base_url=page_url,
-                                agency_id=agency["id"],
-                                board_name=board_name,
-                                limit=direct_limit,
-                            )
-                            for item in direct_items:
-                                if is_site_chrome_noise(f"{item.title} {item.file_name} {item.file_url}"):
-                                    continue
-                                if (
-                                    item.file_url not in seen_file_urls
-                                    and board_collected < cur_board_cap
-                                    and len(agency_items) < max_docs_per_agency
-                                ):
-                                    seen_file_urls.add(item.file_url)
-                                    agency_items.append(item)
-                                    board_collected += 1
-                                    found_new_on_page = True
-
-                            if (
-                                len(agency_items) < max_docs_per_agency
-                                and board_collected < cur_board_cap
-                            ):
-                                post_links = extract_post_links_from_html(
-                                    html=resp.text,
-                                    base_url=page_url,
-                                    limit=max(cur_board_cap * 2, 10),
-                                )
-                                new_posts = [
-                                    (u, t) for (u, t) in post_links if u not in seen_post_urls
-                                ]
-                                for post_url, post_title in new_posts:
-                                    seen_post_urls.add(post_url)
-                                    found_new_on_page = True
-                                    if (
-                                        len(agency_items) >= max_docs_per_agency
-                                        or board_collected >= cur_board_cap
-                                    ):
-                                        break
-                                    if delay_seconds > 0:
-                                        await asyncio.sleep(delay_seconds)
-                                    try:
-                                        detail_resp = await fetch_with_session_retry(
-                                            client, post_url
-                                        )
-                                        detail_resp.raise_for_status()
-                                        per_post_limit = min(
-                                            max_files_per_post,
-                                            cur_board_cap - board_collected,
-                                            max_docs_per_agency - len(agency_items),
-                                        )
-                                        detail_items = extract_attachment_links_from_detail_html(
-                                            html=detail_resp.text,
-                                            base_url=post_url,
-                                            agency_id=agency["id"],
-                                            board_name=board_name,
-                                            post_title=post_title,
-                                            limit=per_post_limit,
-                                        )
-                                        for item in detail_items:
-                                            if (
-                                                item.file_url not in seen_file_urls
-                                                and board_collected < cur_board_cap
-                                                and len(agency_items) < max_docs_per_agency
-                                            ):
-                                                seen_file_urls.add(item.file_url)
-                                                agency_items.append(item)
-                                                board_collected += 1
-                                    except Exception as exc:
-                                        agency_errors.append(
-                                            f"{agency['id']} 상세({post_url}): {exc}"
-                                        )
-
-                            if not found_new_on_page:
-                                break
-
-                final_items = agency_items[:max_docs_per_agency]
+                final_items = _round_robin_merge(per_board_items, max_docs_per_agency)
                 logger.info(
                     "[탐색] %s: 첨부 %d건 발견 (오류 %d건)",
                     agency["id"],
@@ -971,59 +1068,77 @@ class PortalCrawler:
 
         return discovered, blocked_urls, errors
 
+    async def _download_with_client(
+        self,
+        client: httpx.AsyncClient,
+        safe_url: str,
+        effective_referer: str,
+        fallback_format: str,
+        max_file_bytes: int,
+    ) -> tuple[bytes, str, Optional[str], Optional[str]]:
+        resp = await client.get(safe_url, headers={"Referer": effective_referer})
+        if (
+            resp.status_code == 404
+            and "/comm/nttfiledownload.do?filekey=" in safe_url.lower()
+        ):
+            fallback_url = re.sub(
+                r"/comm/nttFileDownload\.do\?fileKey=",
+                "/common/nttFileDownload.do?fileKey=",
+                safe_url,
+                flags=re.IGNORECASE,
+            )
+            safe_fallback = assert_public_url(fallback_url)
+            resp = await client.get(safe_fallback, headers={"Referer": effective_referer})
+        resp.raise_for_status()
+        assert_public_url(str(resp.url))
+        raw_len_hdr = resp.headers.get("content-length", "").strip()
+        if raw_len_hdr.isdigit() and int(raw_len_hdr) > max_file_bytes:
+            raise ValueError(
+                f"파일 크기 한도({max_file_bytes // (1024 * 1024)}MB) 초과"
+            )
+        content = resp.content
+        if len(content) > max_file_bytes:
+            raise ValueError(
+                f"파일 크기 한도({max_file_bytes // (1024 * 1024)}MB) 초과"
+            )
+        sha_short = hashlib.sha256(content).hexdigest()[:8]
+
+        cd_header = resp.headers.get("content-disposition", "")
+        detected_name = parse_content_disposition_filename(cd_header)
+        name_hint = detected_name or str(resp.url)
+        inferred_fallback = infer_file_format(name_hint, cd_header) or fallback_format
+        detected_fmt = detect_format_from_bytes(content, fallback=inferred_fallback)
+        return content, sha_short, detected_name, detected_fmt
+
     async def download_file_with_meta(
         self,
         file_url: str,
         fallback_format: str = "",
         max_file_bytes: int = 25 * 1024 * 1024,
         referer: str = "",
+        client: Optional[httpx.AsyncClient] = None,
     ) -> tuple[bytes, str, Optional[str], Optional[str]]:
         safe_url = assert_public_url(file_url)
         parsed = urlparse(safe_url)
         effective_referer = referer.strip() or f"{parsed.scheme}://{parsed.netloc}/"
-        ssl_ctx = build_crawler_ssl_context()
-        async with httpx.AsyncClient(
-            timeout=30.0,
-            follow_redirects=True,
-            verify=ssl_ctx,
-            headers={
-                "User-Agent": CRAWLER_USER_AGENT,
-                "Referer": effective_referer,
-            },
-        ) as client:
-            resp = await client.get(safe_url)
-            if (
-                resp.status_code == 404
-                and "/comm/nttfiledownload.do?filekey=" in safe_url.lower()
-            ):
-                fallback_url = re.sub(
-                    r"/comm/nttFileDownload\.do\?fileKey=",
-                    "/common/nttFileDownload.do?fileKey=",
-                    safe_url,
-                    flags=re.IGNORECASE,
-                )
-                safe_fallback = assert_public_url(fallback_url)
-                resp = await client.get(safe_fallback)
-            resp.raise_for_status()
-            assert_public_url(str(resp.url))
-            raw_len_hdr = resp.headers.get("content-length", "").strip()
-            if raw_len_hdr.isdigit() and int(raw_len_hdr) > max_file_bytes:
-                raise ValueError(
-                    f"파일 크기 한도({max_file_bytes // (1024 * 1024)}MB) 초과"
-                )
-            content = resp.content
-            if len(content) > max_file_bytes:
-                raise ValueError(
-                    f"파일 크기 한도({max_file_bytes // (1024 * 1024)}MB) 초과"
-                )
-            sha_short = hashlib.sha256(content).hexdigest()[:8]
-
-            cd_header = resp.headers.get("content-disposition", "")
-            detected_name = parse_content_disposition_filename(cd_header)
-            name_hint = detected_name or str(resp.url)
-            inferred_fallback = infer_file_format(name_hint, cd_header) or fallback_format
-            detected_fmt = detect_format_from_bytes(content, fallback=inferred_fallback)
-            return content, sha_short, detected_name, detected_fmt
+        if client is not None:
+            return await self._download_with_client(
+                client=client,
+                safe_url=safe_url,
+                effective_referer=effective_referer,
+                fallback_format=fallback_format,
+                max_file_bytes=max_file_bytes,
+            )
+        async with self._build_async_client(
+            timeout=_build_crawler_timeout(max(30.0, self.timeout_seconds))
+        ) as owned_client:
+            return await self._download_with_client(
+                client=owned_client,
+                safe_url=safe_url,
+                effective_referer=effective_referer,
+                fallback_format=fallback_format,
+                max_file_bytes=max_file_bytes,
+            )
 
     async def download_file(self, file_url: str) -> tuple[bytes, str]:
         content, sha_short, _, _ = await self.download_file_with_meta(file_url)
