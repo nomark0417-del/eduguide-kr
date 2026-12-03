@@ -14,7 +14,7 @@ import {
   normalizeKoreanSearchText,
   tokenizeQuery,
 } from '../../web/src/utils/search';
-import { AGENCIES_WITH_BOARDS } from './data/agencyBoards';
+import { AGENCIES_WITH_BOARDS, BOARD_LABELS } from './data/agencyBoards';
 import {
   applyLifecycleSuperseding,
   countCoveredAgencies,
@@ -484,8 +484,8 @@ export function extractPostLinksFromHtml(
     const gweMatch =
       !goViewMatch && isBbsList
         ? `${onclick} ${href}`.match(
-            /goView\(\s*['"]?(\d+)['"]?\s*(?:,\s*['"]([^'"]*)['"])?/i
-          )
+          /goView\(\s*['"]?(\d+)['"]?\s*(?:,\s*['"]([^'"]*)['"])?/i
+        )
         : null;
 
     if (goViewMatch) {
@@ -662,8 +662,8 @@ export function extractAttachmentLinksFromDetailHtml(
       }
       effectiveLabel =
         attrTitleClean &&
-        inferFileFormat(attrTitleClean) &&
-        !inferFileFormat(anchor.text)
+          inferFileFormat(attrTitleClean) &&
+          !inferFileFormat(anchor.text)
           ? attrTitleClean
           : anchor.text || attrTitleClean;
       fmt = inferFileFormat(effectiveLabel) ?? inferFileFormat(absUrl);
@@ -1018,11 +1018,11 @@ async function probeRemoteAttachmentMeta(
       detectFormatFromHeaderBytes(
         prefixBytes,
         inferFileFormat(detectedName, cd) ??
-          (contentType.includes('pdf')
-            ? 'pdf'
-            : item.fileFormat === 'unknown'
-              ? ''
-              : item.fileFormat)
+        (contentType.includes('pdf')
+          ? 'pdf'
+          : item.fileFormat === 'unknown'
+            ? ''
+            : item.fileFormat)
       ) ??
       inferFileFormat(detectedName, cd) ??
       (item.fileFormat === 'unknown' ? null : item.fileFormat);
@@ -1221,6 +1221,54 @@ function scorePostTitleForQuery(title: string, queryTokens: string[]): number {
   return score;
 }
 
+export function selectBoardsForWorkerRun(
+  boardUrls: string[],
+  boardLabels: Record<string, string>,
+  queryTokens: string[],
+  maxBoards = 4,
+  rotationSlot = 0
+): Array<{ url: string; label: string }> {
+  const mapped = boardUrls.map((url) => ({
+    url,
+    label: boardLabels[url] ?? '공개 자료실',
+  }));
+  if (mapped.length <= maxBoards) {
+    return mapped;
+  }
+
+  const len = mapped.length;
+  const offset = ((rotationSlot % len) + len) % len;
+  const rotated = [...mapped.slice(offset), ...mapped.slice(0, offset)];
+
+  if (queryTokens.length > 0) {
+    const scored = mapped
+      .map((entry, idx) => ({
+        entry,
+        idx,
+        score: scorePostTitleForQuery(entry.label, queryTokens),
+      }))
+      .filter((item) => item.score > 0)
+      .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx))
+      .slice(0, maxBoards)
+      .map((item) => item.entry);
+
+    if (scored.length >= maxBoards) {
+      return scored;
+    }
+    const chosenUrls = new Set(scored.map((e) => e.url));
+    for (const candidate of mapped) {
+      if (scored.length >= maxBoards) break;
+      if (!chosenUrls.has(candidate.url)) {
+        chosenUrls.add(candidate.url);
+        scored.push(candidate);
+      }
+    }
+    return scored;
+  }
+
+  return rotated.slice(0, maxBoards);
+}
+
 export async function runCrawlPipeline(
   db: D1Database,
   env: Env,
@@ -1304,7 +1352,7 @@ export async function runCrawlPipeline(
       MAX_OUTBOUND_FETCHES -
       outboundFetches -
       (discoveredItems.length + agencyItems.length + extraReserveItems) *
-        PROBE_RESERVE_PER_ITEM;
+      PROBE_RESERVE_PER_ITEM;
 
     if (remainingDiscoveryBudget() <= 0) {
       budgetExhausted = true;
@@ -1312,9 +1360,20 @@ export async function runCrawlPipeline(
     }
 
     const seenUrls = new Set<string>();
+    const rotationSlot =
+      queryTokens.length > 0
+        ? 0
+        : Math.floor(Date.now() / (60 * 60 * 1000)) + agencyIdx * 2;
+    const selectedBoards = selectBoardsForWorkerRun(
+      agency.boardUrls,
+      BOARD_LABELS,
+      queryTokens,
+      4,
+      rotationSlot
+    );
     const boardQuota = Math.max(
       1,
-      Math.ceil(maxDocsPerAgency / Math.max(1, agency.boardUrls.length))
+      Math.ceil(maxDocsPerAgency / Math.max(1, selectedBoards.length))
     );
     const remainingAgencies = targetAgencies.length - agencyIdx;
     const availForAgency = remainingDiscoveryBudget();
@@ -1324,8 +1383,8 @@ export async function runCrawlPipeline(
         ? availForAgency
         : Math.max(4, Math.floor(availForAgency / remainingAgencies));
 
-    for (let boardIdx = 0; boardIdx < agency.boardUrls.length; boardIdx += 1) {
-      const boardUrl = agency.boardUrls[boardIdx];
+    for (let boardIdx = 0; boardIdx < selectedBoards.length; boardIdx += 1) {
+      const { url: boardUrl, label: boardLabel } = selectedBoards[boardIdx];
       const agencyRemainingBudget = Math.min(
         remainingDiscoveryBudget(),
         agencyDiscoveryCap - (outboundFetches - agencyStartFetches)
@@ -1347,7 +1406,7 @@ export async function runCrawlPipeline(
         continue;
       }
 
-      const remainingBoards = Math.max(1, agency.boardUrls.length - boardIdx);
+      const remainingBoards = Math.max(1, selectedBoards.length - boardIdx);
       const remainingAgency = maxDocsPerAgency - agencyItems.length;
       if (remainingAgency <= 0) break;
       const curBoardCap = Math.min(
@@ -1361,7 +1420,7 @@ export async function runCrawlPipeline(
           : Math.max(2, Math.floor(agencyRemainingBudget / remainingBoards));
       let boardCollected = 0;
       const seenPostUrls = new Set<string>();
-      const boardName = `${agency.name} 공개 자료실`;
+      const boardName = boardLabel || `${agency.name} 공개 자료실`;
 
       const canFetchInBoard = (reserveExtra = 0): boolean =>
         remainingDiscoveryBudget() - reserveExtra > 0 &&

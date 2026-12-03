@@ -16,7 +16,7 @@ import certifi
 import httpx
 from bs4 import BeautifulSoup
 
-from app.data.seed_catalog import AGENCIES
+from app.data.seed_catalog import AGENCIES, BOARD_LABEL_MAP
 from app.security import SecurityPolicyError, assert_public_url
 
 logger = logging.getLogger(__name__)
@@ -849,7 +849,7 @@ class PortalCrawler:
                             agency_blocked.append(f"{board_url} ({exc})")
                             continue
 
-                        board_name = f"{agency['name']} 공개 자료실"
+                        board_name = BOARD_LABEL_MAP.get(board_url, f"{agency['name']} 공개 자료실")
                         seen_post_urls: set[str] = set()
 
                         for page_num in range(1, total_pages + 1):

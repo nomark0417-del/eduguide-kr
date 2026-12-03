@@ -708,8 +708,14 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--worker-url", default=DEFAULT_WORKER_URL)
     parser.add_argument("--agencies", default="all")
     parser.add_argument("--max-pages", type=int, default=5)
-    parser.add_argument("--max-docs-per-agency", type=int, default=35)
+    parser.add_argument("--max-docs-per-agency", type=int, default=60)
     parser.add_argument("--max-file-mb", type=int, default=25)
+    parser.add_argument(
+        "--sync-ordinances",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="elis.go.kr 교육자치법규(조례·규칙·훈령)도 함께 동기화합니다.",
+    )
     parser.add_argument("--batch-size", type=int, default=5)
     parser.add_argument("--delay", type=float, default=0.2)
     parser.add_argument("--dry-run", action="store_true")

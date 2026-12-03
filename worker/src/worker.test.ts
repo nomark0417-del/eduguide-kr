@@ -7,8 +7,9 @@ import {
   extractPostLinksFromHtml,
   parseContentDispositionFilename,
   runCrawlPipeline,
+  selectBoardsForWorkerRun,
 } from './crawler';
-import { AGENCIES_WITH_BOARDS } from './data/agencyBoards';
+import { AGENCIES_WITH_BOARDS, BOARD_LABELS } from './data/agencyBoards';
 import worker, { resolveScheduledSlice, type WorkerEnv } from './index';
 import {
   assertPublicUrl,
@@ -1290,14 +1291,35 @@ describe('Worker HTTP routes with memory D1', () => {
     expect(files[0].fileName).toBe('2026 학사운영 지침.hwpx');
   });
 
-  it('covers all 18 agencies with at least 3 verified public boards each', () => {
+  it('covers all 18 agencies with expanded verified department boards (>= 4 each, >= 200 total) and selects rotated/query-prioritized subsets for Worker', () => {
     expect(AGENCIES_WITH_BOARDS).toHaveLength(18);
+    let totalBoards = 0;
     for (const agency of AGENCIES_WITH_BOARDS) {
-      expect(agency.boardUrls.length).toBeGreaterThanOrEqual(3);
+      expect(agency.boardUrls.length).toBeGreaterThanOrEqual(4);
+      totalBoards += agency.boardUrls.length;
       for (const boardUrl of agency.boardUrls) {
         expect(() => assertPublicUrl(boardUrl)).not.toThrow();
+        expect(BOARD_LABELS[boardUrl]).toBeTruthy();
       }
     }
+    expect(totalBoards).toBeGreaterThanOrEqual(200);
+
+    const seoul = AGENCIES_WITH_BOARDS.find((a) => a.id === 'seoul')!;
+    const querySelected = selectBoardsForWorkerRun(
+      seoul.boardUrls,
+      BOARD_LABELS,
+      ['감사'],
+      4,
+      0
+    );
+    expect(querySelected).toHaveLength(4);
+    expect(querySelected.some((b) => b.label.includes('감사'))).toBe(true);
+
+    const rot0 = selectBoardsForWorkerRun(seoul.boardUrls, BOARD_LABELS, [], 4, 0);
+    const rot1 = selectBoardsForWorkerRun(seoul.boardUrls, BOARD_LABELS, [], 4, 4);
+    expect(rot0).toHaveLength(4);
+    expect(rot1).toHaveLength(4);
+    expect(rot0.map((b) => b.url)).not.toEqual(rot1.map((b) => b.url));
   });
 
   it('builds paginated board URLs across all 5 Korean education CMS families', () => {
