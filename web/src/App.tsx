@@ -1242,6 +1242,7 @@ export function App() {
           crawlAbortRef.current = true;
         }}
         onOpenPreview={(docId) => handleOpenPreview(docId)}
+        onOpenBulkCrawlPanel={() => setActiveTab('files')}
       />
 
       <TelegramSimulator

@@ -38,6 +38,7 @@ interface RealtimeCrawlModalProps {
   onStartCrawl: (options: RealtimeCrawlStartOptions) => void;
   onStopCrawl: () => void;
   onOpenPreview: (docId: string) => void;
+  onOpenBulkCrawlPanel?: () => void;
 }
 
 const DEFAULT_AGENCY_SELECTION = ['moe', 'seoul', 'busan'];
@@ -60,6 +61,7 @@ export const RealtimeCrawlModal: React.FC<RealtimeCrawlModalProps> = ({
   onStartCrawl,
   onStopCrawl,
   onOpenPreview,
+  onOpenBulkCrawlPanel,
 }) => {
   const [selectedIds, setSelectedIds] = useState<string[]>(DEFAULT_AGENCY_SELECTION);
   const [prioritizeQuery, setPrioritizeQuery] = useState<boolean>(true);
@@ -301,6 +303,27 @@ export const RealtimeCrawlModal: React.FC<RealtimeCrawlModalProps> = ({
                   </li>
                 ))}
               </ul>
+            </div>
+          )}
+
+          {onOpenBulkCrawlPanel && (
+            <div className="flex flex-col gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between">
+              <div className="text-[11px] leading-relaxed text-indigo-950">
+                <strong className="font-semibold">
+                  211개 부서 게시판 · HWP/HWPX/PDF 전체 본문 + 17개 자치법규 일괄 수집
+                </strong>
+                은 GitHub Actions Python 대량수집 버튼으로 실행할 수 있습니다.
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenBulkCrawlPanel();
+                }}
+                className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-indigo-700"
+              >
+                일괄수집 파일함에서 실행
+              </button>
             </div>
           )}
         </div>

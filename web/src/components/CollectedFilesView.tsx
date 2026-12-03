@@ -395,7 +395,7 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
               </div>
               <div className="mt-0.5 text-[11px] text-slate-600">
                 {connectionMode === 'api_live'
-                  ? 'Cloudflare Workers 백엔드에 연결됨 · 관리자 토큰 없이 버튼 한 번으로 최신 공개 자료를 즉시 받아올 수 있습니다. (관리자 토큰·Dry-Run·Python 대량수집은 고급 제어에서 사용)'
+                  ? 'Cloudflare Workers 백엔드에 연결됨 · 관리자 토큰 없이 버튼 한 번으로 최신 공개 자료를 즉시 받아올 수 있습니다. (아래 카드에서 GitHub Actions Python 전체 대량수집 실행 · Dry-Run은 고급 제어)'
                   : 'Cloudflare Workers 백엔드 연결 시 실시간 공개 자료실 수집 및 보안 점검을 여기서 바로 실행할 수 있습니다.'}
               </div>
             </div>
@@ -450,7 +450,7 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
                   onClick={() => setShowAdvanced((v) => !v)}
                   className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
                 >
-                  {showAdvanced ? '관리자 고급 제어 닫기' : '관리자 고급 제어 · Python 대량수집'}
+                  {showAdvanced ? '고급 제어(Dry-Run) 닫기' : '고급 제어 · Dry-Run'}
                 </button>
               )}
 
@@ -495,9 +495,9 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
             </div>
           )}
 
-          {(showAdvanced || !onRealtimeCrawl) && onDispatchBulkCrawl && (
-            <div className="rounded-xl border border-indigo-200 bg-white/90 p-3 space-y-2.5">
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          {onDispatchBulkCrawl && (
+            <div className="rounded-xl border border-indigo-200 bg-white/95 p-3.5 shadow-2xs space-y-2.5">
+              <div className="flex flex-col gap-2.5 xl:flex-row xl:items-center xl:justify-between">
                 <div>
                   <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-[#1B365D]">
                     <Cloud className="h-3.5 w-3.5 text-indigo-600" />
@@ -518,6 +518,21 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {!(showAdvanced || !onRealtimeCrawl) && (
+                    <div className="relative">
+                      <KeyRound className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        value={adminToken}
+                        onChange={(e) => handleTokenChange(e.target.value)}
+                        placeholder="CRAWL_ADMIN_TOKEN 입력"
+                        aria-label="대량수집 관리자 토큰"
+                        className="w-48 rounded-xl border border-slate-300 bg-white py-2 pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:outline-none"
+                      />
+                    </div>
+                  )}
+
                   <button
                     type="button"
                     disabled={connectionMode !== 'api_live' || isDispatchingBulkCrawl}
