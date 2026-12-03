@@ -222,6 +222,27 @@ export interface LawSearchResponse {
   bundles: LawBundle[];
 }
 
+export interface EducationOrdinance {
+  id: string;
+  agencyId: string;
+  agencyName: string;
+  title: string;
+  ordinanceKind: string;
+  promulgationDate: string;
+  revisionType: string;
+  mstId: string;
+  lawGoKrUrl: string;
+  elisUrl: string;
+  collectedAt: string;
+}
+
+export interface OrdinanceListResponse {
+  totalCount: number;
+  items: EducationOrdinance[];
+  agencyCounts: Record<string, number>;
+  sourceMode: 'd1' | 'live' | 'seed';
+}
+
 export interface CrawlRunRequest {
   dryRun?: boolean;
   agencyIds?: string[];

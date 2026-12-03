@@ -1,6 +1,7 @@
 import { getAgencyById, SOURCE_CHANNEL_LABELS } from '../../web/src/data/agencies';
 import { MOCK_LAW_BUNDLES } from '../../web/src/data/mockLaws';
 import type {
+  EducationOrdinance,
   LawBundle,
   LawSearchResponse,
   LawSearchResultItem,
@@ -19,7 +20,14 @@ import {
   findBestSnippet,
   generateRagAnswer,
 } from '../../web/src/utils/search';
-import { getGuidelineById, loadAllGuidelines } from './repository';
+import { fetchRecentOrdinancesFromElis } from './crawler';
+import {
+  getGuidelineById,
+  loadAllGuidelines,
+  loadAllOrdinances,
+  queryOrdinances,
+  upsertOrdinances,
+} from './repository';
 import { assertPublicUrl, signDownloadToken } from './security';
 
 const LAW_SEARCH_ENDPOINT = 'https://www.law.go.kr/DRF/lawSearch.do';
@@ -486,11 +494,48 @@ export async function searchLawsProxy(
     }
   }
 
+  let combinedItems: LawSearchResultItem[] = [...seedItems];
+  let ordinLiveFromElis = false;
+
+  if (target === 'ordin') {
+    let ordRes = await queryOrdinances(db, { q: query.trim(), limit: 20 });
+    if (ordRes.items.length === 0 && query.trim()) {
+      try {
+        const elisItems = await fetchRecentOrdinancesFromElis({
+          query: query.trim(),
+          pageSize: 50,
+        });
+        if (elisItems.length > 0) {
+          await upsertOrdinances(db, elisItems);
+          ordinLiveFromElis = true;
+          ordRes = await queryOrdinances(db, { q: query.trim(), limit: 20 });
+        }
+      } catch {
+        // Fallback to D1/seed cleanly
+      }
+    }
+    const existingNames = new Set(combinedItems.map((i) => i.lawName));
+    const ordItems: LawSearchResultItem[] = ordRes.items
+      .filter((ord) => !existingNames.has(ord.title))
+      .map((ord: EducationOrdinance) => ({
+        lawName: ord.title,
+        lawId: ord.mstId,
+        mstId: ord.mstId,
+        target: 'ordin',
+        promulgationDate: ord.promulgationDate,
+        effectiveDate: ord.promulgationDate,
+        ministryOrAgency: ord.agencyName,
+        lawGoKrUrl: ord.lawGoKrUrl,
+        matchedBundleId: matchBundleId(ord.title),
+      }));
+    combinedItems = [...ordItems, ...combinedItems];
+  }
+
   const seedRes: LawSearchResponse = {
     query,
     target,
-    sourceMode: 'seed',
-    items: seedItems,
+    sourceMode: ordinLiveFromElis ? 'live' : 'seed',
+    items: combinedItems,
     bundles: matchedBundles,
   };
   await setCachedLawPayload(db, cacheKey, seedRes, lawOc ? 30 : ttl);
@@ -552,6 +597,16 @@ export async function fetchLawServiceProxy(
           error: err instanceof Error ? err.message : String(err),
         })
       );
+    }
+  }
+
+  if (target === 'ordin') {
+    const ords = await loadAllOrdinances(db);
+    const matchedOrd = ords.find((o) => o.mstId === lawId || o.id === lawId);
+    if (matchedOrd) {
+      const out = { sourceMode: 'seed', target, id: lawId, data: matchedOrd };
+      await setCachedLawPayload(db, cacheKey, out, lawOc ? 30 : ttl);
+      return out;
     }
   }
 

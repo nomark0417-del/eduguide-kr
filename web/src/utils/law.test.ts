@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
+import { AGENCIES } from '../data/agencies';
 import { MOCK_GUIDELINES } from '../data/mockGuidelines';
-import { MOCK_LAW_BUNDLES } from '../data/mockLaws';
+import { MOCK_EDUCATION_ORDINANCES, MOCK_LAW_BUNDLES } from '../data/mockLaws';
 import {
+  filterEducationOrdinances,
   findLegalBasisForQuery,
   formatLawThreeTierCsv,
+  formatOrdinancesCsv,
   getLawRowsForDocument,
   searchLawRows,
 } from './law';
@@ -55,5 +58,30 @@ describe('national law three-tier integration', () => {
     expect(csv).toContain('2단 시행령');
     expect(csv).toContain('3단 시행규칙/행정규칙');
     expect(csv).toContain('서울교육청');
+  });
+
+  it('covers all 17 regional education offices in MOCK_EDUCATION_ORDINANCES, matches 규칙/교육규칙 uniformly, and neutralizes CSV formula injection', () => {
+    const regionalIds = AGENCIES.filter((a) => a.id !== 'moe').map((a) => a.id);
+    const seededAgencies = new Set(MOCK_EDUCATION_ORDINANCES.map((o) => o.agencyId));
+    for (const id of regionalIds) {
+      expect(seededAgencies.has(id)).toBe(true);
+    }
+
+    const ruleMatched = filterEducationOrdinances(
+      [
+        {
+          ...MOCK_EDUCATION_ORDINANCES[0],
+          id: 'ord-edu-rule-1',
+          ordinanceKind: '교육규칙',
+          title: '=HYPERLINK("https://evil.test","서울 교육규칙")',
+        },
+      ],
+      { kind: '규칙' }
+    );
+    expect(ruleMatched.totalCount).toBe(1);
+
+    const ordCsv = formatOrdinancesCsv(ruleMatched.items);
+    expect(ordCsv.startsWith('\uFEFF')).toBe(true);
+    expect(ordCsv).toContain("'=HYPERLINK");
   });
 });

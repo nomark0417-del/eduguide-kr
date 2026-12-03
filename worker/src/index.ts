@@ -3,6 +3,7 @@ import { MOCK_LAW_BUNDLES } from '../../web/src/data/mockLaws';
 import type {
   CrawlBatchSummary,
   CrawlRunRequest,
+  EducationOrdinance,
   FileFormat,
   GuidelineCategory,
   GuidelineDocument,
@@ -10,19 +11,22 @@ import type {
   SourceChannel,
 } from '../../web/src/types/guideline';
 import { buildSignedTxtContent, filterAndRankGuidelines } from '../../web/src/utils/search';
-import { runCrawlPipeline } from './crawler';
+import { fetchRecentOrdinancesFromElis, runCrawlPipeline } from './crawler';
 import { AGENCIES_WITH_BOARDS } from './data/agencyBoards';
 import {
   applyLifecycleSuperseding,
   countGuidelines,
+  countOrdinances,
   findGuidelineIdsBySourceUrls,
   getBatchSummary,
   getGuidelineById,
   getRealtimeCooldownRemainingMs,
   loadAllGuidelines,
+  queryOrdinances,
   saveBatchSummary,
   setRealtimeCooldown,
   upsertGuideline,
+  upsertOrdinances,
 } from './repository';
 import {
   assertPublicUrl,
@@ -448,6 +452,44 @@ async function handleApiRequest(
     return jsonResponse(MOCK_LAW_BUNDLES);
   }
 
+  if (path === '/api/laws/ordinances' && method === 'GET') {
+    const agencyId = url.searchParams.get('agencyId') ?? '';
+    const kind = url.searchParams.get('kind') ?? '';
+    const q = url.searchParams.get('q') ?? '';
+    const limit = Number(url.searchParams.get('limit') ?? '50') || 50;
+    const refresh =
+      url.searchParams.get('refresh') === '1' ||
+      url.searchParams.get('refresh') === 'true';
+
+    let liveOverride: EducationOrdinance[] | undefined;
+    if (refresh) {
+      try {
+        const fetched = await fetchRecentOrdinancesFromElis({
+          agencyId: agencyId && agencyId !== 'all' ? agencyId : undefined,
+          query: q || undefined,
+          pageSize: 50,
+        });
+        if (fetched.length > 0) {
+          liveOverride = fetched;
+          try {
+            await upsertOrdinances(env.DB, fetched);
+          } catch {
+            // Serve fetched live ordinances even if D1 table isn't migrated yet
+          }
+        }
+      } catch {
+        // Ignore network fetch failure and serve cached/seed D1 ordinances
+      }
+    }
+
+    const result = await queryOrdinances(
+      env.DB,
+      { agencyId, kind, q, limit },
+      liveOverride
+    );
+    return jsonResponse(result);
+  }
+
   if (path === '/api/laws/search' && method === 'GET') {
     const query = url.searchParams.get('query') ?? '';
     const rawTarget = url.searchParams.get('target');
@@ -710,6 +752,108 @@ async function handleApiRequest(
 
     const totalDocs = await countGuidelines(env.DB);
     return jsonResponse({ upserted, supersededCount, rejected, totalDocs });
+  }
+
+  if (path === '/api/admin/ordinances/bulk-upsert' && method === 'POST') {
+    const tokenOk = await timingSafeVerify(
+      request.headers.get('X-Crawl-Token'),
+      env.CRAWL_ADMIN_TOKEN
+    );
+    if (!tokenOk) {
+      return jsonResponse({ detail: '유효하지 않은 수집 실행 토큰입니다.' }, 403);
+    }
+
+    const body = (await request.json().catch(() => null)) as {
+      ordinances?: unknown;
+    } | null;
+    if (!body || !Array.isArray(body.ordinances)) {
+      return jsonResponse({ detail: 'ordinances 배열 필드가 필요합니다.' }, 400);
+    }
+    if (body.ordinances.length > 100) {
+      return jsonResponse(
+        { detail: '요청당 최대 100건까지만 일괄 적재할 수 있습니다.' },
+        400
+      );
+    }
+
+    const validItems: EducationOrdinance[] = [];
+    const rejected: Array<{ id?: string; reason: string }> = [];
+
+    for (const rawItem of body.ordinances) {
+      const candidate = (rawItem ?? {}) as Partial<EducationOrdinance>;
+      const id = typeof candidate.id === 'string' ? candidate.id.trim() : '';
+      const agencyId =
+        typeof candidate.agencyId === 'string' ? candidate.agencyId.trim() : '';
+      const agencyName =
+        typeof candidate.agencyName === 'string' ? candidate.agencyName.trim() : '';
+      const title =
+        typeof candidate.title === 'string' ? candidate.title.trim() : '';
+      const lawGoKrUrl =
+        typeof candidate.lawGoKrUrl === 'string'
+          ? candidate.lawGoKrUrl.trim()
+          : '';
+      const elisUrl =
+        typeof candidate.elisUrl === 'string' ? candidate.elisUrl.trim() : '';
+
+      if (!id || !agencyId || !agencyName || !title || !lawGoKrUrl) {
+        rejected.push({ id: id || undefined, reason: '필수 자치법규 필드 누락' });
+        continue;
+      }
+
+      try {
+        const safeLawUrl = assertPublicUrl(lawGoKrUrl);
+        const safeElisUrl = elisUrl
+          ? assertPublicUrl(elisUrl)
+          : `https://www.elis.go.kr/edulaw/eduLawList?srchKwd=${encodeURIComponent(title)}`;
+        validItems.push({
+          id,
+          agencyId,
+          agencyName,
+          title,
+          ordinanceKind:
+            typeof candidate.ordinanceKind === 'string' && candidate.ordinanceKind.trim()
+              ? candidate.ordinanceKind.trim()
+              : '기타',
+          promulgationDate:
+            typeof candidate.promulgationDate === 'string'
+              ? candidate.promulgationDate.trim()
+              : '',
+          revisionType:
+            typeof candidate.revisionType === 'string'
+              ? candidate.revisionType.trim()
+              : '기타',
+          mstId:
+            typeof candidate.mstId === 'string' && candidate.mstId.trim()
+              ? candidate.mstId.trim()
+              : id,
+          lawGoKrUrl: safeLawUrl,
+          elisUrl: safeElisUrl,
+          collectedAt:
+            typeof candidate.collectedAt === 'string' && candidate.collectedAt.trim()
+              ? candidate.collectedAt.trim()
+              : new Date().toISOString().slice(0, 10),
+        });
+      } catch (err) {
+        rejected.push({
+          id,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    try {
+      const upserted = await upsertOrdinances(env.DB, validItems);
+      const totalOrdinances = await countOrdinances(env.DB);
+      return jsonResponse({ upserted, rejected, totalOrdinances });
+    } catch (err) {
+      return jsonResponse(
+        {
+          detail: '자치법규 D1 일괄 적재에 실패했습니다.',
+          error: err instanceof Error ? err.message : String(err),
+        },
+        500
+      );
+    }
   }
 
   const fileUploadMatch = path.match(/^\/api\/admin\/files\/([^/]+)$/);

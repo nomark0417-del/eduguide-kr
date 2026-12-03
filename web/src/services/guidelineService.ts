@@ -1,6 +1,6 @@
 import { getAgencyById, SOURCE_CHANNEL_LABELS } from '../data/agencies';
 import { CRAWL_BATCH_SUMMARY, MOCK_GUIDELINES } from '../data/mockGuidelines';
-import { MOCK_LAW_BUNDLES } from '../data/mockLaws';
+import { MOCK_EDUCATION_ORDINANCES, MOCK_LAW_BUNDLES } from '../data/mockLaws';
 import type {
   BackendHealthResponse,
   CrawlBatchSummary,
@@ -11,12 +11,18 @@ import type {
   LawBundle,
   LawSearchResponse,
   LawSearchResultItem,
+  OrdinanceListResponse,
   RagAnswer,
   SearchFilters,
   SignedUrlResponse,
   TelegramBotReply,
 } from '../types/guideline';
-import { findLegalBasisForQuery, searchLawRows, type LawRowMatch } from '../utils/law';
+import {
+  filterEducationOrdinances,
+  findLegalBasisForQuery,
+  searchLawRows,
+  type LawRowMatch,
+} from '../utils/law';
 import {
   filterAndRankGuidelines,
   findBestSnippet,
@@ -35,6 +41,13 @@ export interface GuidelineService {
     query: string,
     target?: 'law' | 'admrul' | 'ordin'
   ): Promise<LawSearchResponse>;
+  listOrdinances(params?: {
+    agencyId?: string;
+    kind?: string;
+    q?: string;
+    limit?: number;
+    refresh?: boolean;
+  }): Promise<OrdinanceListResponse>;
   askRag(query: string, includeDeprecated?: boolean): Promise<RagAnswer | null>;
   requestSignedDownloadUrl(docId: string): Promise<SignedUrlResponse>;
   getPdfPreviewUrl(docId: string): string | null;
@@ -111,6 +124,18 @@ export class MockGuidelineService implements GuidelineService {
       items,
       bundles,
     };
+  }
+
+  async listOrdinances(
+    params: {
+      agencyId?: string;
+      kind?: string;
+      q?: string;
+      limit?: number;
+      refresh?: boolean;
+    } = {}
+  ): Promise<OrdinanceListResponse> {
+    return filterEducationOrdinances(MOCK_EDUCATION_ORDINANCES, params, 'seed');
   }
 
   async askRag(
@@ -352,6 +377,41 @@ export class ApiGuidelineService implements GuidelineService {
       );
     } catch {
       return this.fallback.searchLawsRemote(query, target);
+    }
+  }
+
+  async listOrdinances(
+    params: {
+      agencyId?: string;
+      kind?: string;
+      q?: string;
+      limit?: number;
+      refresh?: boolean;
+    } = {}
+  ): Promise<OrdinanceListResponse> {
+    try {
+      const search = new URLSearchParams();
+      if (params.agencyId && params.agencyId !== 'all') {
+        search.set('agencyId', params.agencyId);
+      }
+      if (params.kind && params.kind !== 'all') {
+        search.set('kind', params.kind);
+      }
+      if (params.q && params.q.trim()) {
+        search.set('q', params.q.trim());
+      }
+      if (params.limit) {
+        search.set('limit', String(params.limit));
+      }
+      if (params.refresh) {
+        search.set('refresh', '1');
+      }
+      const qs = search.toString();
+      return await this.requestJson<OrdinanceListResponse>(
+        `/api/laws/ordinances${qs ? `?${qs}` : ''}`
+      );
+    } catch {
+      return this.fallback.listOrdinances(params);
     }
   }
 

@@ -1,5 +1,12 @@
 import { CRAWL_BATCH_SUMMARY, MOCK_GUIDELINES } from '../../web/src/data/mockGuidelines';
-import type { CrawlBatchSummary, GuidelineDocument } from '../../web/src/types/guideline';
+import { MOCK_EDUCATION_ORDINANCES } from '../../web/src/data/mockLaws';
+import type {
+  CrawlBatchSummary,
+  EducationOrdinance,
+  GuidelineDocument,
+  OrdinanceListResponse,
+} from '../../web/src/types/guideline';
+import { filterEducationOrdinances } from '../../web/src/utils/law';
 
 const GENERIC_TITLE_STOPWORDS = new Set([
   '지침',
@@ -331,4 +338,119 @@ export async function setRealtimeCooldown(
       JSON.stringify({ agencyId, updatedAt: new Date().toISOString() })
     )
     .run();
+}
+
+export async function upsertOrdinances(
+  db: D1Database,
+  items: EducationOrdinance[]
+): Promise<number> {
+  if (items.length === 0) return 0;
+  const stmts: D1PreparedStatement[] = [];
+  if (items.some((ord) => !/^ordin-.+-seed-/.test(ord.id))) {
+    stmts.push(db.prepare("DELETE FROM ordinances WHERE id LIKE 'ordin-%-seed-%'"));
+  }
+  for (const ord of items) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO ordinances
+           (id, agency_id, agency_name, title, ordinance_kind, promulgation_date, revision_type, mst_id, law_go_kr_url, elis_url, collected_at, payload_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             agency_id = excluded.agency_id,
+             agency_name = excluded.agency_name,
+             title = excluded.title,
+             ordinance_kind = excluded.ordinance_kind,
+             promulgation_date = excluded.promulgation_date,
+             revision_type = excluded.revision_type,
+             mst_id = excluded.mst_id,
+             law_go_kr_url = excluded.law_go_kr_url,
+             elis_url = excluded.elis_url,
+             collected_at = excluded.collected_at,
+             payload_json = excluded.payload_json`
+        )
+        .bind(
+          ord.id,
+          ord.agencyId,
+          ord.agencyName,
+          ord.title,
+          ord.ordinanceKind,
+          ord.promulgationDate,
+          ord.revisionType,
+          ord.mstId,
+          ord.lawGoKrUrl,
+          ord.elisUrl,
+          ord.collectedAt,
+          JSON.stringify(ord)
+        )
+    );
+  }
+  await db.batch(stmts);
+  return items.length;
+}
+
+export async function countOrdinances(db: D1Database): Promise<number> {
+  try {
+    const row = await db
+      .prepare('SELECT COUNT(*) AS cnt FROM ordinances')
+      .first<{ cnt: number }>();
+    return Number(row?.cnt ?? 0);
+  } catch {
+    return MOCK_EDUCATION_ORDINANCES.length;
+  }
+}
+
+async function loadAllOrdinancesWithSource(db: D1Database): Promise<{
+  items: EducationOrdinance[];
+  sourceMode: 'd1' | 'seed';
+}> {
+  try {
+    const res = await db
+      .prepare(
+        'SELECT payload_json FROM ordinances ORDER BY promulgation_date DESC, id DESC'
+      )
+      .all<{ payload_json: string }>();
+
+    const list: EducationOrdinance[] = [];
+    for (const row of res.results ?? []) {
+      try {
+        const parsed = JSON.parse(row.payload_json) as EducationOrdinance;
+        if (!/^ordin-.+-seed-/.test(parsed.id)) {
+          list.push(parsed);
+        }
+      } catch {
+        // Ignore malformed JSON row
+      }
+    }
+    return list.length > 0
+      ? { items: list, sourceMode: 'd1' }
+      : { items: [...MOCK_EDUCATION_ORDINANCES], sourceMode: 'seed' };
+  } catch {
+    return { items: [...MOCK_EDUCATION_ORDINANCES], sourceMode: 'seed' };
+  }
+}
+
+export async function loadAllOrdinances(db: D1Database): Promise<EducationOrdinance[]> {
+  const loaded = await loadAllOrdinancesWithSource(db);
+  return loaded.items;
+}
+
+export async function queryOrdinances(
+  db: D1Database,
+  params: { agencyId?: string; kind?: string; q?: string; limit?: number } = {},
+  liveOverride?: EducationOrdinance[]
+): Promise<OrdinanceListResponse> {
+  const loaded = await loadAllOrdinancesWithSource(db);
+  if (liveOverride && liveOverride.length > 0) {
+    const seen = new Set<string>();
+    const merged: EducationOrdinance[] = [];
+    for (const item of [...liveOverride, ...loaded.items]) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        merged.push(item);
+      }
+    }
+    return filterEducationOrdinances(merged, params, 'live');
+  }
+  return filterEducationOrdinances(loaded.items, params, loaded.sourceMode);
 }

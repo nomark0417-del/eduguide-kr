@@ -1,13 +1,19 @@
 import { getAgencyById } from '../data/agencies';
 import { LAW_LEVEL_META } from '../data/mockLaws';
 import type {
+  EducationOrdinance,
   GuidelineCategory,
   LawBundle,
   LawClauseRef,
   LegalBasisCitation,
+  OrdinanceListResponse,
   ThreeTierRow,
 } from '../types/guideline';
-import { normalizeKoreanSearchText, tokenizeQuery } from './koreanText';
+import {
+  expandTokenAliases,
+  normalizeKoreanSearchText,
+  tokenizeQuery,
+} from './koreanText';
 export { normalizeKoreanSearchText };
 
 export interface LawRowMatch {
@@ -135,10 +141,11 @@ export function findLegalBasisForQuery(
 }
 
 function escapeCsvCell(value: string): string {
-  if (/[",\n\r]/.test(value)) {
-    return `"${value.replace(/"/g, '""')}"`;
+  const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  if (/[",\n\r]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
   }
-  return value;
+  return safe;
 }
 
 function formatClauseForCsv(clause: LawClauseRef | null | undefined): string {
@@ -184,5 +191,68 @@ export function formatLawThreeTierCsv(
       .join(',');
   });
 
+  return '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...csvRows].join('\r\n');
+}
+
+export function filterEducationOrdinances(
+  allOrdinances: EducationOrdinance[],
+  params: { agencyId?: string; kind?: string; q?: string; limit?: number } = {},
+  sourceMode: 'd1' | 'live' | 'seed' = 'seed'
+): OrdinanceListResponse {
+  const agencyId = (params.agencyId ?? '').trim();
+  const kind = (params.kind ?? '').trim();
+  const tokens = tokenizeQuery(params.q ?? '');
+  const limit = Math.min(200, Math.max(1, Number(params.limit ?? 50) || 50));
+
+  const queryMatched = allOrdinances.filter((ord) => {
+    if (kind && kind !== 'all') {
+      const matchesRuleVariant =
+        kind === '규칙' &&
+        (ord.ordinanceKind === '규칙' || ord.ordinanceKind === '교육규칙');
+      if (!matchesRuleVariant && ord.ordinanceKind !== kind) {
+        return false;
+      }
+    }
+    if (tokens.length === 0) return true;
+    const raw = `${ord.agencyName} ${ord.title} ${ord.ordinanceKind} ${ord.revisionType}`.toLowerCase();
+    const norm = normalizeKoreanSearchText(raw);
+    return tokens.every((tok) => {
+      const lowerTok = tok.toLowerCase();
+      const normTok = normalizeKoreanSearchText(lowerTok);
+      if (raw.includes(lowerTok) || (normTok.length >= 2 && norm.includes(normTok))) {
+        return true;
+      }
+      return expandTokenAliases(lowerTok).some((alias) => {
+        const na = normalizeKoreanSearchText(alias);
+        return raw.includes(alias) || (na.length >= 2 && norm.includes(na));
+      });
+    });
+  });
+
+  const agencyCounts: Record<string, number> = {};
+  for (const ord of queryMatched) {
+    agencyCounts[ord.agencyId] = (agencyCounts[ord.agencyId] ?? 0) + 1;
+  }
+
+  const agencyFiltered =
+    agencyId && agencyId !== 'all'
+      ? queryMatched.filter((ord) => ord.agencyId === agencyId)
+      : queryMatched;
+
+  return {
+    totalCount: agencyFiltered.length,
+    items: agencyFiltered.slice(0, limit),
+    agencyCounts,
+    sourceMode,
+  };
+}
+
+export function formatOrdinancesCsv(ordinances: EducationOrdinance[]): string {
+  const headers = ['기관명', '자치법규명', '구분', '공포일자', '제개정구분', '국가법령정보센터 URL'];
+  const csvRows = ordinances.map((o) =>
+    [o.agencyName, o.title, o.ordinanceKind, o.promulgationDate, o.revisionType, o.lawGoKrUrl]
+      .map(escapeCsvCell)
+      .join(',')
+  );
   return '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...csvRows].join('\r\n');
 }

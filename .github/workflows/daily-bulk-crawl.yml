@@ -17,7 +17,7 @@ on:
       max_docs_per_agency:
         description: '기관당 최대 수집 첨부 수'
         required: false
-        default: '35'
+        default: '60'
 
 permissions:
   contents: read
@@ -30,7 +30,7 @@ jobs:
   crawl:
     name: Crawl Public Portals & Sync D1 Full-Text
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -64,7 +64,7 @@ jobs:
         run: |
           AGENCIES="${{ github.event.inputs.agencies || 'all' }}"
           MAX_PAGES="${{ github.event.inputs.max_pages || '5' }}"
-          MAX_DOCS="${{ github.event.inputs.max_docs_per_agency || '35' }}"
+          MAX_DOCS="${{ github.event.inputs.max_docs_per_agency || '60' }}"
           python -m app.cli.bulk_sync_d1 \
             --worker-url https://eduguide-kr.nomark0417.workers.dev \
             --agencies "$AGENCIES" \
