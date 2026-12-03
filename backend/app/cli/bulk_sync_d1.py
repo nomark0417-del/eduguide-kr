@@ -10,6 +10,7 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
+from app.crawlers.ordinance_crawler import fetch_education_ordinances
 from app.crawlers.portal_crawler import (
     SUPPORTED_EXTENSIONS,
     DiscoveredGuidelineFile,
@@ -22,6 +23,7 @@ from app.models import (
     CrawlBatchSummary,
     DocumentSection,
     DocumentTable,
+    EducationOrdinance,
     GuidelineDocument,
 )
 from app.parsers.document_extractor import ExtractedDocument, extract_document_bytes
@@ -314,6 +316,41 @@ async def _post_bulk_upsert_with_retry(
     raise last_exc
 
 
+async def sync_ordinances_to_worker(
+    client: httpx.AsyncClient,
+    base_url: str,
+    admin_token: str,
+    ordinances: List[EducationOrdinance],
+    chunk_size: int = 100,
+) -> Tuple[int, int]:
+    """Upload collected education ordinances in chunks <= 100 to /api/admin/ordinances/bulk-upsert."""
+    if not ordinances:
+        return 0, 0
+    step = max(1, min(100, chunk_size))
+    total_chunks = (len(ordinances) + step - 1) // step
+    total_upserted = 0
+    total_rejected = 0
+    for idx in range(total_chunks):
+        chunk = ordinances[idx * step : (idx + 1) * step]
+        payload = {
+            "ordinances": [
+                o.model_dump(by_alias=True, exclude_none=True) for o in chunk
+            ]
+        }
+        resp = await _post_bulk_upsert_with_retry(
+            client,
+            f"{base_url}/api/admin/ordinances/bulk-upsert",
+            admin_token,
+            payload,
+            batch_label=f"자치법규 배치 {idx + 1}/{total_chunks}",
+        )
+        resp.raise_for_status()
+        res_json = resp.json()
+        total_upserted += int(res_json.get("upserted", 0))
+        total_rejected += len(res_json.get("rejected") or [])
+    return total_upserted, total_rejected
+
+
 async def run_bulk_sync(
     worker_url: str,
     agencies_arg: str,
@@ -327,6 +364,7 @@ async def run_bulk_sync(
     upload_r2: str = "auto",
     backfill_r2: bool = False,
     force_reextract: bool = False,
+    sync_ordinances: bool = True,
 ) -> int:
     base_url = worker_url.rstrip("/")
     admin_token = os.environ.get("CRAWL_ADMIN_TOKEN", "").strip()
@@ -683,9 +721,38 @@ async def run_bulk_sync(
                         r2_failed_count += 1
                         print(f"  [R2 백필 오류] {doc_id} -> {exc}", flush=True)
 
+    ordinance_upserted = 0
+    ordinance_rejected = 0
+    if sync_ordinances and not dry_run:
+        try:
+            collected_ords = await fetch_education_ordinances(
+                agency_ids=target_agency_ids,
+                max_pages=1,
+                page_size=50,
+            )
+            if collected_ords:
+                async with httpx.AsyncClient(timeout=60.0) as ord_client:
+                    ordinance_upserted, ordinance_rejected = await sync_ordinances_to_worker(
+                        client=ord_client,
+                        base_url=base_url,
+                        admin_token=admin_token,
+                        ordinances=collected_ords,
+                    )
+                print(
+                    f"[자치법규 D1 동기화] 수집 {len(collected_ords)}건 -> 적재 {ordinance_upserted}건 (거부 {ordinance_rejected}건)",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[자치법규 동기화 경고] {exc}", flush=True)
+
     r2_summary_line = (
         f"  - R2 바이너리 업로드: 성공 {r2_uploaded_count}건, 실패 {r2_failed_count}건\n"
         if (r2_enabled or backfill_r2)
+        else ""
+    )
+    ordin_summary_line = (
+        f"  - 교육자치법규(elis.go.kr) 동기화: 적재 {ordinance_upserted}건, 거부 {ordinance_rejected}건\n"
+        if sync_ordinances
         else ""
     )
     print(
@@ -693,6 +760,7 @@ async def run_bulk_sync(
         f"  - 탐색 첨부파일: {len(discovered)}건 (신규/보강 대상 {len(prepared_docs)}건, 기존보강 {upgraded_candidates}건)\n"
         f"  - 본문 텍스트 추출 성공: {extracted_count}/{len(prepared_docs)}건\n"
         f"  - D1 반영 결과: 적재 {total_upserted}건, 자동폐지 {total_superseded}건, 거부 {total_rejected}건\n"
+        f"{ordin_summary_line}"
         f"{r2_summary_line}"
         f"  - 건너뜀/오류: 기존 본문중복 {skipped_fulltext}건, 포맷미지원 {skipped_unsupported}건, 다운로드오류 {download_errors}건, 게시판오류 {len(crawl_errors)}건\n"
         f"  - 현재 원격 D1 전체 문서 수: {last_total_docs}건",
@@ -760,6 +828,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             upload_r2=args.upload_r2,
             backfill_r2=args.backfill_r2,
             force_reextract=args.force_reextract,
+            sync_ordinances=args.sync_ordinances,
         )
     )
 

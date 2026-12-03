@@ -190,6 +190,20 @@ class LawSearchResponse(CamelModel):
     bundles: List[LawBundle]
 
 
+class EducationOrdinance(CamelModel):
+    id: str
+    agency_id: str = Field(alias="agencyId")
+    agency_name: str = Field(alias="agencyName")
+    title: str
+    ordinance_kind: str = Field(alias="ordinanceKind")
+    promulgation_date: str = Field(alias="promulgationDate")
+    revision_type: str = Field(alias="revisionType")
+    mst_id: str = Field(alias="mstId")
+    law_go_kr_url: str = Field(alias="lawGoKrUrl")
+    elis_url: str = Field(alias="elisUrl")
+    collected_at: str = Field(alias="collectedAt")
+
+
 class TelegramReference(CamelModel):
     doc_id: str = Field(alias="docId")
     doc_title: str = Field(alias="docTitle")

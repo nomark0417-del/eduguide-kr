@@ -32,6 +32,7 @@ ALLOWED_PUBLIC_ROOT_DOMAINS = (
     "data.go.kr",
     "law.go.kr",
     "open.law.go.kr",
+    "elis.go.kr",
 )
 
 BLOCKED_INTERNAL_TOKENS = (

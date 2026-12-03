@@ -145,9 +145,10 @@ def test_bulk_sync_parse_args_supports_metadata_upgrade_and_r2_flags():
     assert defaults.backfill_r2 is False
 
     custom = parse_args(
-        ["--no-upgrade-metadata-only", "--upload-r2", "always", "--backfill-r2"]
+        ["--no-upgrade-metadata-only", "--no-sync-ordinances", "--upload-r2", "always", "--backfill-r2"]
     )
     assert custom.upgrade_metadata_only is False
+    assert custom.sync_ordinances is False
     assert custom.upload_r2 == "always"
     assert custom.backfill_r2 is True
 
