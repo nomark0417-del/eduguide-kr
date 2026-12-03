@@ -15,6 +15,7 @@ import httpx
 from app.crawlers.ordinance_crawler import fetch_education_ordinances
 from app.crawlers.portal_crawler import (
     SUPPORTED_EXTENSIONS,
+    BoardCrawlStat,
     DiscoveredGuidelineFile,
     PortalCrawler,
     extract_year_and_effective_date,
@@ -38,6 +39,17 @@ DEFAULT_WORKER_URL = "https://eduguide-kr.nomark0417.workers.dev"
 def _compute_next_daily_kst_0300(now_kst: dt.datetime) -> str:
     target = now_kst if now_kst.hour < 3 else (now_kst + dt.timedelta(days=1))
     return f"{target.strftime('%Y-%m-%d')} 03:00 KST"
+
+
+def filter_agencies_csv(requested_agencies: str, shard_agencies: str) -> str:
+    """Intersect user-requested agencies CSV (or 'all') with a Matrix shard's agency list."""
+    shard_list = [x.strip() for x in (shard_agencies or "").split(",") if x.strip()]
+    req_clean = (requested_agencies or "").strip()
+    if not req_clean or req_clean.lower() == "all":
+        return ",".join(shard_list)
+    req_set = {x.strip() for x in req_clean.split(",") if x.strip()}
+    matched = [aid for aid in shard_list if aid in req_set]
+    return ",".join(matched)
 
 
 def _sanitize_utf8(value: str) -> str:
@@ -370,6 +382,9 @@ async def run_bulk_sync(
     download_concurrency: int = 8,
     agency_concurrency: int = 8,
     board_concurrency: int = 3,
+    skip_batch_summary: bool = False,
+    finalize_only: bool = False,
+    shard_agencies: str = "",
 ) -> int:
     base_url = worker_url.rstrip("/")
     admin_token = os.environ.get("CRAWL_ADMIN_TOKEN", "").strip()
@@ -380,20 +395,30 @@ async def run_bulk_sync(
         )
         return 1
 
-    if agencies_arg.strip().lower() in ("", "all"):
+    effective_agencies_arg = agencies_arg
+    if shard_agencies.strip() and not finalize_only:
+        effective_agencies_arg = filter_agencies_csv(agencies_arg, shard_agencies)
+        if not effective_agencies_arg:
+            print(
+                f"[안내] 현재 샤드({shard_agencies})에 일치하는 대상 기관이 없어 건너뜁니다.",
+                flush=True,
+            )
+            return 0
+
+    if effective_agencies_arg.strip().lower() in ("", "all"):
         target_agency_ids = [str(a["id"]) for a in AGENCIES]
     else:
         valid_ids = {str(a["id"]) for a in AGENCIES}
         target_agency_ids = [
-            x.strip() for x in agencies_arg.split(",") if x.strip() in valid_ids
+            x.strip() for x in effective_agencies_arg.split(",") if x.strip() in valid_ids
         ]
         if not target_agency_ids:
-            print(f"[오류] 유효한 기관 ID가 없습니다: {agencies_arg}", file=sys.stderr)
+            print(f"[오류] 유효한 기관 ID가 없습니다: {effective_agencies_arg}", file=sys.stderr)
             return 1
 
     print(
         f"=== Python 대량 본문 수집 및 D1 동기화 시작 "
-        f"(대상 {len(target_agency_ids)}개 기관, 게시판당 최대 {max_pages}p, 기관당 {max_docs_per_agency}건, dryRun={dry_run}) ===",
+        f"(대상 {len(target_agency_ids)}개 기관, 게시판당 최대 {max_pages}p, 기관당 {max_docs_per_agency}건, dryRun={dry_run}, finalizeOnly={finalize_only}) ===",
         flush=True,
     )
 
@@ -462,32 +487,52 @@ async def run_bulk_sync(
             )
         )
 
-    def _on_agency_done(aid: str, count: int, err_count: int) -> None:
-        print(
-            f"  [탐색 진행] {aid}: 첨부 {count}건 발견 (오류 {err_count}건)",
-            flush=True,
+    if finalize_only:
+        discovered: List[DiscoveredGuidelineFile] = []
+        blocked_urls: List[str] = []
+        crawl_errors: List[str] = []
+        board_stats: List[BoardCrawlStat] = []
+    else:
+        def _on_agency_done(aid: str, count: int, err_count: int) -> None:
+            print(
+                f"  [탐색 진행] {aid}: 첨부 {count}건 발견 (오류 {err_count}건)",
+                flush=True,
+            )
+
+        known_fulltext_urls = (
+            {
+                url
+                for url, meta in existing_by_url.items()
+                if meta.get("engine") != "cf-workers-metadata-crawler"
+            }
+            if (not force_reextract and existing_by_url)
+            else None
         )
+        board_stats = []
 
-    discover_kwargs: Dict[str, Any] = {
-        "agency_ids": target_agency_ids,
-        "max_docs_per_agency": max_docs_per_agency,
-        "max_pages_per_board": max_pages,
-        "delay_seconds": delay,
-        "on_agency_done": _on_agency_done,
-    }
-    discover_sig = inspect.signature(crawler.discover_agency_files).parameters
-    if "agency_concurrency" in discover_sig or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in discover_sig.values()
-    ):
-        discover_kwargs["agency_concurrency"] = max(1, min(18, agency_concurrency))
-    if "board_concurrency" in discover_sig or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in discover_sig.values()
-    ):
-        discover_kwargs["board_concurrency"] = max(1, min(6, board_concurrency))
+        discover_kwargs: Dict[str, Any] = {
+            "agency_ids": target_agency_ids,
+            "max_docs_per_agency": max_docs_per_agency,
+            "max_pages_per_board": max_pages,
+            "delay_seconds": delay,
+            "on_agency_done": _on_agency_done,
+        }
+        discover_sig = inspect.signature(crawler.discover_agency_files).parameters
+        accepts_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in discover_sig.values()
+        )
+        if "agency_concurrency" in discover_sig or accepts_var_kw:
+            discover_kwargs["agency_concurrency"] = max(1, min(18, agency_concurrency))
+        if "board_concurrency" in discover_sig or accepts_var_kw:
+            discover_kwargs["board_concurrency"] = max(1, min(6, board_concurrency))
+        if known_fulltext_urls and ("existing_urls" in discover_sig or accepts_var_kw):
+            discover_kwargs["existing_urls"] = known_fulltext_urls
+        if "board_stats_out" in discover_sig or accepts_var_kw:
+            discover_kwargs["board_stats_out"] = board_stats
 
-    discovered, blocked_urls, crawl_errors = await crawler.discover_agency_files(
-        **discover_kwargs
-    )
+        discovered, blocked_urls, crawl_errors = await crawler.discover_agency_files(
+            **discover_kwargs
+        )
 
     if not dry_run and upgrade_metadata_only and metadata_only_docs:
         discovered_urls = {item.file_url for item in discovered}
@@ -661,7 +706,46 @@ async def run_bulk_sync(
     r2_failed_count = 0
     uploaded_r2_ids: set[str] = set()
 
-    if prepared_docs:
+    if finalize_only and not dry_run:
+        now_kst = dt.datetime.now(KST_TZ)
+        covered_agencies = len(existing_agency_ids)
+        final_summary = CrawlBatchSummary(
+            batchId=f"pybulk-{now_kst.strftime('%Y-%m-%d-%H%M%S')}",
+            scheduledCron="매일 03:00~04:00 (KST) · 전국 18개 기관 자동 수집 + Python 본문 동기화",
+            lastRunAt=now_kst.strftime("%Y-%m-%d %H:%M KST"),
+            nextRunAt=_compute_next_daily_kst_0300(now_kst),
+            agenciesCovered=covered_agencies,
+            totalAgencies=len(AGENCIES),
+            publicOnlyVerified=True,
+            gcsBucket="r2://eduguide-files (R2 Binary Cache)" if r2_enabled else "d1://eduguide-db (Python Full-Text Sync)",
+            firestoreCollection="D1:guidelines",
+        )
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await _post_bulk_upsert_with_retry(
+                client,
+                f"{base_url}/api/admin/guidelines/bulk-upsert",
+                admin_token,
+                {
+                    "documents": [],
+                    "batchSummary": final_summary.model_dump(
+                        by_alias=True, exclude_none=True
+                    ),
+                },
+                batch_label="최종 배치 요약 갱신",
+            )
+            if resp.status_code != 200:
+                print(
+                    f"[오류] 최종 배치 요약 갱신 실패 (HTTP {resp.status_code}): {resp.text[:300]}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if ordinance_task is not None and not ordinance_task.done():
+                    ordinance_task.cancel()
+                    await asyncio.gather(ordinance_task, return_exceptions=True)
+                return 1
+            res_json = resp.json()
+            last_total_docs = int(res_json.get("totalDocs", last_total_docs))
+    elif prepared_docs:
         chunk_size = max(1, min(50, batch_size))
         total_chunks = (len(prepared_docs) + chunk_size - 1) // chunk_size
 
@@ -688,7 +772,7 @@ async def run_bulk_sync(
                         doc.model_dump(by_alias=True, exclude_none=True) for doc in chunk
                     ]
                 }
-                if chunk_idx == total_chunks - 1:
+                if not skip_batch_summary and chunk_idx == total_chunks - 1:
                     payload["batchSummary"] = final_summary.model_dump(
                         by_alias=True, exclude_none=True
                     )
@@ -830,6 +914,41 @@ async def run_bulk_sync(
         except Exception as exc:
             print(f"[자치법규 동기화 경고] {exc}", flush=True)
 
+    health_reported = 0
+    if board_stats and not dry_run and not finalize_only:
+        checked_at_iso = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+        report_payload = [
+            {
+                "boardUrl": st.board_url,
+                "agencyId": st.agency_id,
+                "boardName": st.board_name,
+                "itemCount": st.item_count,
+                "errorMessage": st.error_message,
+                "topPostUrl": st.top_post_url,
+                "checkedAt": checked_at_iso,
+            }
+            for st in board_stats
+        ]
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as health_client:
+                for i in range(0, len(report_payload), 200):
+                    h_resp = await _post_bulk_upsert_with_retry(
+                        health_client,
+                        f"{base_url}/api/admin/board-health/report",
+                        admin_token,
+                        {"reports": report_payload[i : i + 200]},
+                        batch_label="게시판 헬스 리포트",
+                    )
+                    if h_resp.status_code == 200:
+                        health_reported += int(h_resp.json().get("recorded", 0))
+                    else:
+                        print(
+                            f"[게시판 헬스 경고] HTTP {h_resp.status_code}: {h_resp.text[:160]}",
+                            flush=True,
+                        )
+        except Exception as exc:
+            print(f"[게시판 헬스 보고 경고] {exc}", flush=True)
+
     r2_summary_line = (
         f"  - R2 바이너리 업로드: 성공 {r2_uploaded_count}건, 실패 {r2_failed_count}건\n"
         if (r2_enabled or backfill_r2)
@@ -912,6 +1031,21 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=3,
         help="기관당 동시 탐색 부서 게시판 수 (기본 3)",
     )
+    parser.add_argument(
+        "--shard-agencies",
+        default="",
+        help="Matrix 샤드 기관 목록 (지정 시 --agencies 와 교집합만 실행)",
+    )
+    parser.add_argument(
+        "--skip-batch-summary",
+        action="store_true",
+        help="D1 적재 시 batchSummary 덮어쓰기를 건너뜁니다 (샤드 병렬 실행용).",
+    )
+    parser.add_argument(
+        "--finalize-only",
+        action="store_true",
+        help="게시판 크롤링 없이 원격 D1 기준 최종 batchSummary(+자치법규)만 갱신합니다.",
+    )
     return parser.parse_args(argv)
 
 
@@ -935,6 +1069,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             download_concurrency=args.download_concurrency,
             agency_concurrency=args.agency_concurrency,
             board_concurrency=args.board_concurrency,
+            skip_batch_summary=args.skip_batch_summary,
+            finalize_only=args.finalize_only,
+            shard_agencies=args.shard_agencies,
         )
     )
 

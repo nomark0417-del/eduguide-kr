@@ -1,6 +1,7 @@
 import { AGENCIES } from '../../web/src/data/agencies';
 import { MOCK_LAW_BUNDLES } from '../../web/src/data/mockLaws';
 import type {
+  BoardHealthReportItem,
   BulkCrawlDispatchRequest,
   CrawlBatchSummary,
   CrawlRunRequest,
@@ -12,7 +13,12 @@ import type {
   SourceChannel,
 } from '../../web/src/types/guideline';
 import { buildSignedTxtContent, filterAndRankGuidelines } from '../../web/src/utils/search';
-import { fetchRecentOrdinancesFromElis, runCrawlPipeline } from './crawler';
+import {
+  ALL_KNOWN_BOARDS,
+  fetchRecentOrdinancesFromElis,
+  runCrawlPipeline,
+  runLightweightBoardWatch,
+} from './crawler';
 import { AGENCIES_WITH_BOARDS } from './data/agencyBoards';
 import {
   applyLifecycleSuperseding,
@@ -20,10 +26,12 @@ import {
   countOrdinances,
   findGuidelineIdsBySourceUrls,
   getBatchSummary,
+  getBoardHealthSummary,
   getGuidelineById,
   getRealtimeCooldownRemainingMs,
   loadAllGuidelines,
   queryOrdinances,
+  recordBoardHealthBatch,
   saveBatchSummary,
   setRealtimeCooldown,
   upsertGuideline,
@@ -165,6 +173,26 @@ function splitParam(val: string | null): string[] {
 
 function hasText(val: string | undefined): boolean {
   return Boolean(val && val.trim().length > 0);
+}
+
+function createWatchDispatcher(env: WorkerEnv) {
+  return async (agenciesCsv: string) => {
+    const res = await dispatchGithubBulkCrawl(env, {
+      agencies: agenciesCsv,
+      maxPages: 2,
+      maxDocsPerAgency: 20,
+    });
+    if (res.status === 200 && 'dispatched' in res.body) {
+      return {
+        dispatched: true,
+        actionsUrl: res.body.actionsUrl,
+      };
+    }
+    return {
+      dispatched: false,
+      detail: 'detail' in res.body ? res.body.detail : `HTTP ${res.status}`,
+    };
+  };
 }
 
 async function handleApiRequest(
@@ -904,6 +932,106 @@ async function handleApiRequest(
     return jsonResponse(result.body, result.status);
   }
 
+  if (path === '/api/admin/board-health/report' && method === 'POST') {
+    const tokenOk = await timingSafeVerify(
+      request.headers.get('X-Crawl-Token'),
+      env.CRAWL_ADMIN_TOKEN
+    );
+    if (!tokenOk) {
+      return jsonResponse({ detail: '유효하지 않은 수집 실행 토큰입니다.' }, 403);
+    }
+
+    const body = (await request.json().catch(() => null)) as {
+      reports?: unknown;
+    } | null;
+    if (!body || !Array.isArray(body.reports)) {
+      return jsonResponse({ detail: 'reports 배열 필드가 필요합니다.' }, 400);
+    }
+    if (body.reports.length > 250) {
+      return jsonResponse(
+        { detail: '요청당 최대 250개 게시판 리포트까지만 저장할 수 있습니다.' },
+        400
+      );
+    }
+
+    const validReports: BoardHealthReportItem[] = [];
+    for (const raw of body.reports) {
+      const item = (raw ?? {}) as Partial<BoardHealthReportItem>;
+      const boardUrl = typeof item.boardUrl === 'string' ? item.boardUrl.trim() : '';
+      const agencyId = typeof item.agencyId === 'string' ? item.agencyId.trim() : '';
+      const boardName =
+        typeof item.boardName === 'string' && item.boardName.trim()
+          ? item.boardName.trim()
+          : `${agencyId} 공개 자료실`;
+      if (!boardUrl || !agencyId) continue;
+
+      let safeBoardUrl: string;
+      let safeTopPostUrl: string | null = null;
+      try {
+        safeBoardUrl = assertPublicUrl(boardUrl);
+        if (typeof item.topPostUrl === 'string' && item.topPostUrl.trim()) {
+          safeTopPostUrl = assertPublicUrl(item.topPostUrl.trim());
+        }
+      } catch {
+        continue;
+      }
+
+      validReports.push({
+        boardUrl: safeBoardUrl,
+        agencyId,
+        boardName,
+        itemCount: Math.max(0, Math.trunc(Number(item.itemCount) || 0)),
+        errorMessage:
+          typeof item.errorMessage === 'string' && item.errorMessage.trim()
+            ? item.errorMessage.trim()
+            : null,
+        topPostUrl: safeTopPostUrl,
+        checkedAt:
+          typeof item.checkedAt === 'string' && item.checkedAt.trim()
+            ? item.checkedAt.trim()
+            : undefined,
+      });
+    }
+
+    const recorded = await recordBoardHealthBatch(env.DB, validReports);
+    return jsonResponse({ ok: true, recorded });
+  }
+
+  if (path === '/api/board-health' && method === 'GET') {
+    const agencyId = url.searchParams.get('agencyId')?.trim() || undefined;
+    const onlyIssues =
+      url.searchParams.get('onlyIssues') === '1' ||
+      url.searchParams.get('onlyIssues') === 'true';
+    const summary = await getBoardHealthSummary(env.DB, ALL_KNOWN_BOARDS, {
+      agencyId,
+      onlyIssues,
+    });
+    return jsonResponse(summary);
+  }
+
+  if (path === '/api/admin/board-watch/run' && method === 'POST') {
+    const tokenOk = await timingSafeVerify(
+      request.headers.get('X-Crawl-Token'),
+      env.CRAWL_ADMIN_TOKEN
+    );
+    if (!tokenOk) {
+      return jsonResponse({ detail: '유효하지 않은 수집 실행 토큰입니다.' }, 403);
+    }
+
+    const body = (await request.json().catch(() => ({}))) as {
+      maxBoards?: number;
+      triggerDispatch?: boolean;
+      agencyIds?: string[];
+    };
+    const result = await runLightweightBoardWatch(env.DB, env, {
+      maxBoards: body?.maxBoards,
+      triggerDispatch: body?.triggerDispatch ?? true,
+      agencyIds: Array.isArray(body?.agencyIds) ? body.agencyIds : undefined,
+      onTriggerDispatch: createWatchDispatcher(env),
+    });
+    return jsonResponse(result);
+  }
+
   const fileUploadMatch = path.match(/^\/api\/admin\/files\/([^/]+)$/);
   if (fileUploadMatch && method === 'PUT') {
     const tokenOk = await timingSafeVerify(
@@ -1063,6 +1191,28 @@ export default {
     env: WorkerEnv,
     ctx: ExecutionContext
   ): Promise<void> {
+    if (controller.cron?.trim() === '30 * * * *') {
+      ctx.waitUntil(
+        runLightweightBoardWatch(env.DB, env, {
+          maxBoards: 36,
+          triggerDispatch: true,
+          onTriggerDispatch: createWatchDispatcher(env),
+        }).then((res) => {
+          console.log(
+            JSON.stringify({
+              message: 'board_watch_completed',
+              cron: controller.cron,
+              checkedBoards: res.checkedBoards,
+              changedAgencies: res.changedAgencies,
+              dispatched: res.dispatched,
+              dispatchReason: res.dispatchReason,
+            })
+          );
+        })
+      );
+      return;
+    }
+
     const { sliceIdx, agencyIds, includeOpenGoKr } = resolveScheduledSlice(
       controller.cron
     );

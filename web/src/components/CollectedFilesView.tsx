@@ -1,5 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Activity,
+  AlertTriangle,
   Bookmark,
   BookmarkCheck,
   CheckCircle2,
@@ -19,6 +21,7 @@ import {
 } from 'lucide-react';
 import { AGENCIES, getAgencyById, SOURCE_CHANNEL_LABELS } from '../data/agencies';
 import type {
+  BoardHealthSummaryResponse,
   BulkCrawlDispatchRequest,
   CrawlBatchSummary,
   CrawlRunRequest,
@@ -60,6 +63,11 @@ interface CollectedFilesViewProps {
   bulkCrawlRuns?: WorkflowRunSummary[];
   bulkActionsUrl?: string;
   githubDispatchMode?: 'live' | 'unconfigured';
+  boardHealth?: BoardHealthSummaryResponse | null;
+  isRunningBoardWatch?: boolean;
+  boardWatchMessage?: string | null;
+  onRefreshBoardHealth?: () => void;
+  onTriggerBoardWatch?: (adminToken: string, agencyIds?: string[]) => void;
   onDispatchBulkCrawl?: (
     request: BulkCrawlDispatchRequest,
     adminToken: string
@@ -89,6 +97,11 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
   bulkCrawlRuns = [],
   bulkActionsUrl = 'https://github.com/nomark0417-del/eduguide-kr/actions/workflows/daily-bulk-crawl.yml',
   githubDispatchMode,
+  boardHealth = null,
+  isRunningBoardWatch = false,
+  boardWatchMessage = null,
+  onRefreshBoardHealth,
+  onTriggerBoardWatch,
   onDispatchBulkCrawl,
   onRefreshBulkCrawlStatus,
   onTriggerCrawl,
@@ -107,6 +120,7 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
   const [crawlScope, setCrawlScope] = useState<string>('all_batched');
   const [tokenNotice, setTokenNotice] = useState<string | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showAllHealthBoards, setShowAllHealthBoards] = useState(false);
 
   const handleTokenChange = (value: string) => {
     setAdminToken(value);
@@ -644,6 +658,176 @@ export const CollectedFilesView: React.FC<CollectedFilesViewProps> = ({
                   })}
                 </div>
               )}
+            </div>
+          )}
+
+          {(boardHealth || onTriggerBoardWatch) && (
+            <div className="rounded-xl border border-slate-200 bg-white/95 p-3.5 shadow-2xs space-y-2.5">
+              <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
+                <div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-[#1B365D]">
+                    <Activity className="h-3.5 w-3.5 text-emerald-600" />
+                    <span>211개 부서 게시판 수집 상태 · 매시간 자동 경량 감시</span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-600">
+                    매시간 정각+30분마다 Worker가 가장 오래된 36개 게시판 1페이지를 점검하고, 새 글이 감지된 교육청만 Python 전체 본문 수집을 자동 실행합니다.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {onTriggerBoardWatch && (
+                    <button
+                      type="button"
+                      disabled={connectionMode !== 'api_live' || isRunningBoardWatch}
+                      onClick={() => {
+                        const token = requireAdminToken('경량 목록 감시 실행');
+                        if (!token) return;
+                        const scopeIds =
+                          crawlScope === 'sample_4'
+                            ? ['moe', 'seoul', 'busan', 'gyeongnam']
+                            : crawlScope.startsWith('agency:')
+                              ? [crawlScope.replace(/^agency:/, '')]
+                              : undefined;
+                        onTriggerBoardWatch(token, scopeIds);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3 py-2 text-xs font-semibold text-white shadow-xs hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${isRunningBoardWatch ? 'animate-spin' : ''}`}
+                      />
+                      <span>
+                        {isRunningBoardWatch
+                          ? '목록 감시 점검 중...'
+                          : '경량 목록 감시 즉시 실행 (36개)'}
+                      </span>
+                    </button>
+                  )}
+
+                  {onRefreshBoardHealth && (
+                    <button
+                      type="button"
+                      disabled={connectionMode !== 'api_live'}
+                      onClick={onRefreshBoardHealth}
+                      className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      <span>진단 새로고침</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {boardHealth && (
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  <span className="rounded-full bg-slate-100 px-2.5 py-1 font-semibold text-slate-700">
+                    전체 {boardHealth.totalBoards}개
+                  </span>
+                  <span className="rounded-full bg-emerald-100 px-2.5 py-1 font-semibold text-emerald-800">
+                    정상 {boardHealth.healthyBoards}개
+                  </span>
+                  <span
+                    className={`rounded-full px-2.5 py-1 font-semibold ${
+                      boardHealth.warningZeroBoards > 0
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-slate-100 text-slate-500'
+                    }`}
+                  >
+                    연속 0건 주의(3회+) {boardHealth.warningZeroBoards}개
+                  </span>
+                  <span
+                    className={`rounded-full px-2.5 py-1 font-semibold ${
+                      boardHealth.errorBoards > 0
+                        ? 'bg-rose-100 text-rose-800'
+                        : 'bg-slate-100 text-slate-500'
+                    }`}
+                  >
+                    접속·파싱 오류 {boardHealth.errorBoards}개
+                  </span>
+                  <span className="rounded-full bg-slate-100 px-2.5 py-1 font-medium text-slate-600">
+                    미점검 {boardHealth.neverCheckedBoards}개
+                  </span>
+                  {boardHealth.items.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllHealthBoards((prev) => !prev)}
+                      className="ml-auto text-[11px] font-semibold text-indigo-700 hover:underline"
+                    >
+                      {showAllHealthBoards
+                        ? '이상 게시판만 보기'
+                        : `전체 목록 펼치기 (${boardHealth.items.length}개)`}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {boardWatchMessage && (
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-[11px] font-medium text-emerald-950">
+                  {boardWatchMessage}
+                </div>
+              )}
+
+              {boardHealth && (() => {
+                const displayBoards = showAllHealthBoards
+                  ? boardHealth.items.slice(0, 30)
+                  : boardHealth.items
+                      .filter((b) => b.status === 'error' || b.status === 'warning_zero')
+                      .slice(0, 12);
+                if (displayBoards.length === 0) return null;
+                return (
+                  <div className="max-h-48 overflow-y-auto rounded-lg border border-slate-200 divide-y divide-slate-100 text-[11px]">
+                    {displayBoards.map((board) => {
+                      const agency = getAgencyById(board.agencyId);
+                      const isSafeHttp = /^https?:\/\//i.test(board.boardUrl);
+                      return (
+                        <div
+                          key={board.boardUrl}
+                          className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-slate-50/50"
+                        >
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            {board.status === 'error' ? (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-semibold text-rose-800">
+                                <AlertTriangle className="h-3 w-3" />
+                                오류 {board.consecutiveFailures}회
+                              </span>
+                            ) : board.status === 'warning_zero' ? (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                                연속 0건 {board.consecutiveZeroItems}회
+                              </span>
+                            ) : board.status === 'healthy' ? (
+                              <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                                정상 ({board.lastItemCount}건)
+                              </span>
+                            ) : (
+                              <span className="rounded-full bg-slate-200 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                                미점검
+                              </span>
+                            )}
+                            <span className="font-semibold text-slate-800">
+                              [{agency.shortName}] {board.boardName}
+                            </span>
+                            {board.lastError && (
+                              <span className="truncate max-w-xs text-rose-700">
+                                {board.lastError}
+                              </span>
+                            )}
+                          </div>
+                          {isSafeHttp && (
+                            <a
+                              href={board.boardUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-indigo-700 hover:underline shrink-0"
+                            >
+                              <span>게시판 열기</span>
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
             </div>
           )}
         </div>

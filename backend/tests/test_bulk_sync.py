@@ -4,6 +4,7 @@ import zipfile
 from app.cli.bulk_sync_d1 import (
     _sanitize_utf8,
     build_guideline_document_from_bytes,
+    filter_agencies_csv,
     parse_args,
     run_bulk_sync,
 )
@@ -368,3 +369,229 @@ def test_run_bulk_sync_parallelizes_downloads_and_skips_existing_fulltext(monkey
     assert len(downloaded_urls) == 6
     assert peak_downloads >= 2
     assert sum(upserted_batches) == 6
+
+
+def test_discover_agency_files_stops_pagination_at_known_watermark(monkeypatch):
+    import asyncio
+    from urllib.parse import parse_qs, urlparse
+    import httpx
+
+    requested_urls = []
+    known_board_url = "https://www.moe.go.kr/boardCnts/listRenew.do?boardID=316"
+    pinned_board_url = "https://www.moe.go.kr/boardCnts/listRenew.do?boardID=333"
+
+    fake_agencies = [
+        {
+            "id": "moe",
+            "name": "교육부",
+            "shortName": "교육부",
+            "boardUrls": [known_board_url, pinned_board_url],
+        }
+    ]
+    monkeypatch.setattr("app.crawlers.portal_crawler.AGENCIES", fake_agencies)
+
+    known_urls = {
+        "https://www.moe.go.kr/upload/known_1.pdf",
+        "https://www.moe.go.kr/upload/known_2.pdf",
+        "https://www.moe.go.kr/upload/known_3.pdf",
+        "https://www.moe.go.kr/upload/pinned_1.pdf",
+        "https://www.moe.go.kr/upload/pinned_2.pdf",
+    }
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        requested_urls.append(url_str)
+        qs = parse_qs(urlparse(url_str).query)
+        board_id = (qs.get("boardID") or [""])[0]
+        page = (qs.get("page") or ["1"])[0]
+
+        if board_id == "316":
+            if page == "1":
+                return httpx.Response(
+                    200,
+                    text=(
+                        '<a href="/upload/known_1.pdf">기수집1.pdf</a>'
+                        '<a href="/upload/known_2.pdf">기수집2.pdf</a>'
+                        '<a href="/upload/known_3.pdf">기수집3.pdf</a>'
+                    ),
+                )
+            return httpx.Response(
+                200,
+                text='<a href="/upload/older_page2.pdf">구문서.pdf</a>',
+            )
+
+        if board_id == "333":
+            if page == "1":
+                return httpx.Response(
+                    200,
+                    text=(
+                        '<a href="/upload/pinned_1.pdf">고정공지1.pdf</a>'
+                        '<a href="/upload/pinned_2.pdf">고정공지2.pdf</a>'
+                        '<a href="/upload/fresh_item.pdf">신규지침.pdf</a>'
+                    ),
+                )
+            return httpx.Response(
+                200,
+                text=(
+                    '<a href="/upload/known_1.pdf">기수집1.pdf</a>'
+                    '<a href="/upload/known_2.pdf">기수집2.pdf</a>'
+                    '<a href="/upload/known_3.pdf">기수집3.pdf</a>'
+                ),
+            )
+        return httpx.Response(404)
+
+    async def _run():
+        crawler = PortalCrawler(timeout_seconds=5.0, transport=httpx.MockTransport(handler))
+        return await crawler.discover_agency_files(
+            agency_ids=["moe"],
+            max_docs_per_agency=20,
+            max_pages_per_board=4,
+            existing_urls=known_urls,
+        )
+
+    items, blocked, errs = asyncio.run(_run())
+    assert blocked == []
+    assert errs == []
+    assert [it.file_url for it in items] == ["https://www.moe.go.kr/upload/fresh_item.pdf"]
+    # Board 316 had 3 known items and 0 unseen on page 1 -> page 2..4 skipped
+    assert not any("boardID=316" in u and "page=2" in u for u in requested_urls)
+    # Board 333 had 1 unseen on page 1 -> checked page 2, saw 3 known & 0 unseen -> skipped page 3
+    assert any("boardID=333" in u and "page=2" in u for u in requested_urls)
+    assert not any("boardID=333" in u and "page=3" in u for u in requested_urls)
+
+
+def test_filter_agencies_csv_and_finalize_only_mode(monkeypatch):
+    import asyncio
+    import json
+    import httpx
+
+    assert filter_agencies_csv("all", "moe,seoul,busan") == "moe,seoul,busan"
+    assert filter_agencies_csv("seoul,gyeonggi", "moe,seoul,busan") == "seoul"
+    assert filter_agencies_csv("jeju", "moe,seoul,busan") == ""
+
+    args = parse_args(["--skip-batch-summary", "--finalize-only"])
+    assert args.skip_batch_summary is True
+    assert args.finalize_only is True
+
+    posted_payloads = []
+
+    def worker_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/health":
+            return httpx.Response(200, json={"status": "ok", "modes": {"r2": "unconfigured"}})
+        if path == "/api/guidelines":
+            return httpx.Response(
+                200,
+                json=[
+                    {"agencyId": "moe", "sourceUrl": "https://www.moe.go.kr/a.pdf", "extractionEngine": "pdf-1", "gcsPath": "d1://x"},
+                    {"agencyId": "seoul", "sourceUrl": "https://buseo.sen.go.kr/b.pdf", "extractionEngine": "pdf-2", "gcsPath": "d1://y"},
+                ],
+            )
+        if path == "/api/admin/guidelines/bulk-upsert":
+            posted_payloads.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"upserted": 0, "supersededCount": 0, "rejected": [], "totalDocs": 2})
+        return httpx.Response(404)
+
+    monkeypatch.setenv("CRAWL_ADMIN_TOKEN", "test-secret")
+    real_async_client = httpx.AsyncClient
+
+    def patched_async_client(*a, **kw):
+        if "transport" not in kw and "timeout" in kw:
+            kw["transport"] = httpx.MockTransport(worker_handler)
+        return real_async_client(*a, **kw)
+
+    monkeypatch.setattr("app.cli.bulk_sync_d1.httpx.AsyncClient", patched_async_client)
+
+    async def fail_if_called(*a, **kw):
+        raise AssertionError("discover_agency_files must not run in finalize_only mode")
+
+    monkeypatch.setattr(PortalCrawler, "discover_agency_files", fail_if_called)
+
+    rc = asyncio.run(
+        run_bulk_sync(
+            worker_url="https://worker.test",
+            agencies_arg="all",
+            max_pages=5,
+            max_docs_per_agency=60,
+            max_file_mb=25,
+            batch_size=5,
+            delay=0.0,
+            dry_run=False,
+            finalize_only=True,
+            sync_ordinances=False,
+        )
+    )
+    assert rc == 0
+    assert len(posted_payloads) == 1
+    assert posted_payloads[0]["documents"] == []
+    assert posted_payloads[0]["batchSummary"]["agenciesCovered"] == 2
+
+
+def test_run_bulk_sync_reports_board_health_telemetry(monkeypatch):
+    import asyncio
+    import json
+    import httpx
+    from app.crawlers.portal_crawler import BoardCrawlStat
+
+    health_reports = []
+
+    async def fake_discover(self, **kwargs):
+        out = kwargs.get("board_stats_out")
+        if out is not None:
+            out.append(
+                BoardCrawlStat(
+                    board_url="https://www.moe.go.kr/boardCnts/listRenew.do?boardID=316",
+                    agency_id="moe",
+                    board_name="교육부 공지사항",
+                    item_count=4,
+                    error_message=None,
+                    top_post_url="https://www.moe.go.kr/boardCnts/viewRenew.do?boardID=316&boardSeq=55",
+                )
+            )
+        return [], [], []
+
+    async def fake_fetch_ordinances(**kwargs):
+        return []
+
+    def worker_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/health":
+            return httpx.Response(200, json={"status": "ok", "modes": {"r2": "unconfigured"}})
+        if path == "/api/guidelines":
+            return httpx.Response(200, json=[])
+        if path == "/api/admin/board-health/report":
+            payload = json.loads(request.content.decode("utf-8"))
+            health_reports.extend(payload.get("reports", []))
+            return httpx.Response(200, json={"ok": True, "recorded": len(payload.get("reports", []))})
+        return httpx.Response(404)
+
+    monkeypatch.setenv("CRAWL_ADMIN_TOKEN", "test-secret")
+    monkeypatch.setattr(PortalCrawler, "discover_agency_files", fake_discover)
+    monkeypatch.setattr("app.cli.bulk_sync_d1.fetch_education_ordinances", fake_fetch_ordinances)
+
+    real_async_client = httpx.AsyncClient
+
+    def patched_async_client(*a, **kw):
+        if "transport" not in kw and "timeout" in kw:
+            kw["transport"] = httpx.MockTransport(worker_handler)
+        return real_async_client(*a, **kw)
+
+    monkeypatch.setattr("app.cli.bulk_sync_d1.httpx.AsyncClient", patched_async_client)
+
+    rc = asyncio.run(
+        run_bulk_sync(
+            worker_url="https://worker.test",
+            agencies_arg="moe",
+            max_pages=1,
+            max_docs_per_agency=10,
+            max_file_mb=25,
+            batch_size=5,
+            delay=0.0,
+            dry_run=False,
+            sync_ordinances=False,
+        )
+    )
+    assert rc == 0
+    assert len(health_reports) == 1
+    assert health_reports[0]["agencyId"] == "moe"
+    assert health_reports[0]["itemCount"] == 4

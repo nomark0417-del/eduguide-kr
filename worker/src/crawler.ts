@@ -1,5 +1,7 @@
 import { getAgencyById } from '../../web/src/data/agencies';
 import type {
+  BoardHealthReportItem,
+  BoardWatchRunResponse,
   CrawlIngestedDocSummary,
   CrawlRunRequest,
   CrawlRunResponse,
@@ -19,8 +21,13 @@ import { AGENCIES_WITH_BOARDS, BOARD_LABELS } from './data/agencyBoards';
 import {
   applyLifecycleSuperseding,
   countCoveredAgencies,
+  getBoardHealthSummary,
+  getCooldownRemainingMs,
   loadCrawlDedupIndex,
+  recordBoardHealthBatch,
   saveBatchSummary,
+  selectStaleBoardsForWatch,
+  setCooldownUntil,
   upsertGuideline,
   upsertOrdinances,
 } from './repository';
@@ -2064,5 +2071,197 @@ export async function runCrawlPipeline(
     blockedUrls,
     errors,
     ingestedDocs,
+  };
+}
+
+export const ALL_KNOWN_BOARDS: Array<{
+  agencyId: string;
+  boardUrl: string;
+  boardName: string;
+}> = AGENCIES_WITH_BOARDS.flatMap((agency) =>
+  agency.boardUrls.map((boardUrl) => ({
+    agencyId: agency.id,
+    boardUrl,
+    boardName: BOARD_LABELS[boardUrl] ?? `${agency.name} 공개 자료실`,
+  }))
+);
+
+const AUTO_WATCH_DISPATCH_COOLDOWN_KEY = 'auto_watch_dispatch_cooldown';
+const DEFAULT_WATCH_DISPATCH_COOLDOWN_MS = 25 * 60_000;
+
+export async function runLightweightBoardWatch(
+  db: D1Database,
+  env: Env & { GITHUB_DISPATCH_TOKEN?: string },
+  options: {
+    maxBoards?: number;
+    triggerDispatch?: boolean;
+    agencyIds?: string[];
+    dispatchCooldownMs?: number;
+    onTriggerDispatch?: (agenciesCsv: string) => Promise<{
+      dispatched: boolean;
+      actionsUrl?: string;
+      detail?: string;
+    }>;
+  } = {}
+): Promise<BoardWatchRunResponse> {
+  const maxBoards = Math.min(38, Math.max(1, Math.trunc(options.maxBoards ?? 36)));
+  const triggerDispatch = options.triggerDispatch ?? true;
+  const cooldownMs = Math.max(
+    0,
+    options.dispatchCooldownMs ?? DEFAULT_WATCH_DISPATCH_COOLDOWN_MS
+  );
+
+  const selectedBoards = await selectStaleBoardsForWatch(
+    db,
+    ALL_KNOWN_BOARDS,
+    maxBoards,
+    options.agencyIds
+  );
+  const { existingSourceUrls } = await loadCrawlDedupIndex(db);
+  const nowIso = new Date().toISOString();
+  const reports: BoardHealthReportItem[] = [];
+  const changedAgencySet = new Set<string>();
+
+  const checkSingleBoard = async (board: {
+    agencyId: string;
+    boardUrl: string;
+    boardName: string;
+    prevTopPostUrl: string | null;
+  }): Promise<void> => {
+    let safeBoard: string;
+    try {
+      safeBoard = assertPublicUrl(board.boardUrl);
+    } catch (err) {
+      reports.push({
+        boardUrl: board.boardUrl,
+        agencyId: board.agencyId,
+        boardName: board.boardName,
+        itemCount: 0,
+        errorMessage: err instanceof Error ? err.message : String(err),
+        checkedAt: nowIso,
+      });
+      return;
+    }
+
+    try {
+      const resp = await fetchWithTimeout(
+        safeBoard,
+        { headers: { 'User-Agent': CRAWLER_USER_AGENT } },
+        6500
+      );
+      if (!resp.ok) {
+        reports.push({
+          boardUrl: board.boardUrl,
+          agencyId: board.agencyId,
+          boardName: board.boardName,
+          itemCount: 0,
+          errorMessage: `HTTP ${resp.status}`,
+          checkedAt: nowIso,
+        });
+        return;
+      }
+
+      const html = await resp.text();
+      const directItems = extractLinksFromHtml(
+        html,
+        safeBoard,
+        board.agencyId,
+        board.boardName,
+        10
+      ).filter(
+        (item) =>
+          !isSiteChromeNoise(`${item.title} ${item.fileName} ${item.fileUrl}`)
+      );
+      const postLinks = extractPostLinksFromHtml(html, safeBoard, 10);
+      const topPostUrl =
+        postLinks[0]?.url ?? directItems[0]?.fileUrl ?? null;
+
+      const hasUnseenDirect = directItems.some(
+        (item) => !existingSourceUrls.has(item.fileUrl)
+      );
+      const hasNewTopPost = Boolean(
+        topPostUrl &&
+          board.prevTopPostUrl &&
+          topPostUrl !== board.prevTopPostUrl
+      );
+      if (hasUnseenDirect || hasNewTopPost) {
+        changedAgencySet.add(board.agencyId);
+      }
+
+      reports.push({
+        boardUrl: board.boardUrl,
+        agencyId: board.agencyId,
+        boardName: board.boardName,
+        itemCount: directItems.length + postLinks.length,
+        errorMessage: null,
+        topPostUrl,
+        checkedAt: nowIso,
+      });
+    } catch (err) {
+      reports.push({
+        boardUrl: board.boardUrl,
+        agencyId: board.agencyId,
+        boardName: board.boardName,
+        itemCount: 0,
+        errorMessage: err instanceof Error ? err.message : String(err),
+        checkedAt: nowIso,
+      });
+    }
+  };
+
+  for (let i = 0; i < selectedBoards.length; i += 6) {
+    await Promise.allSettled(selectedBoards.slice(i, i + 6).map(checkSingleBoard));
+  }
+
+  await recordBoardHealthBatch(db, reports);
+
+  const changedAgencies = Array.from(changedAgencySet);
+  let dispatched = false;
+  let dispatchReason = 'no_changes';
+  let actionsUrl: string | undefined;
+
+  if (changedAgencies.length > 0) {
+    if (!triggerDispatch) {
+      dispatchReason = 'trigger_disabled';
+    } else if (!env.GITHUB_DISPATCH_TOKEN?.trim()) {
+      dispatchReason = 'missing_github_token';
+    } else {
+      const remainingCooldown = await getCooldownRemainingMs(
+        db,
+        AUTO_WATCH_DISPATCH_COOLDOWN_KEY
+      );
+      if (remainingCooldown > 0) {
+        dispatchReason = 'cooldown_active';
+      } else if (options.onTriggerDispatch) {
+        const outcome = await options.onTriggerDispatch(changedAgencies.join(','));
+        dispatched = outcome.dispatched;
+        actionsUrl = outcome.actionsUrl;
+        dispatchReason = outcome.dispatched
+          ? 'dispatched'
+          : `dispatch_failed: ${outcome.detail ?? 'unknown'}`;
+        if (dispatched && cooldownMs > 0) {
+          await setCooldownUntil(
+            db,
+            AUTO_WATCH_DISPATCH_COOLDOWN_KEY,
+            Date.now() + cooldownMs,
+            { changedAgencies }
+          );
+        }
+      } else {
+        dispatchReason = 'no_dispatcher';
+      }
+    }
+  }
+
+  const healthSummary = await getBoardHealthSummary(db, ALL_KNOWN_BOARDS);
+  return {
+    ok: true,
+    checkedBoards: reports.length,
+    changedAgencies,
+    dispatched,
+    dispatchReason,
+    errorBoards: healthSummary.errorBoards,
+    warningZeroBoards: healthSummary.warningZeroBoards,
+    ...(actionsUrl ? { actionsUrl } : {}),
   };
 }

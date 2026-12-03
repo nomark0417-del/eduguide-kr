@@ -1,6 +1,10 @@
 import { CRAWL_BATCH_SUMMARY, MOCK_GUIDELINES } from '../../web/src/data/mockGuidelines';
 import { MOCK_EDUCATION_ORDINANCES } from '../../web/src/data/mockLaws';
 import type {
+  BoardHealthEntry,
+  BoardHealthReportItem,
+  BoardHealthStatus,
+  BoardHealthSummaryResponse,
   CrawlBatchSummary,
   EducationOrdinance,
   GuidelineDocument,
@@ -306,23 +310,24 @@ export async function countCoveredAgencies(db: D1Database): Promise<number> {
 
 const REALTIME_COOLDOWN_KEY_PREFIX = 'realtime_crawl_cooldown:';
 
-export async function getRealtimeCooldownRemainingMs(
+export async function getCooldownRemainingMs(
   db: D1Database,
-  agencyId: string,
+  cacheKey: string,
   nowMs = Date.now()
 ): Promise<number> {
   const row = await db
     .prepare('SELECT expires_at, payload_json FROM law_cache WHERE cache_key = ?')
-    .bind(`${REALTIME_COOLDOWN_KEY_PREFIX}${agencyId}`)
+    .bind(cacheKey)
     .first<{ expires_at: number; payload_json: string }>();
   if (!row) return 0;
   return Math.max(0, Number(row.expires_at) - nowMs);
 }
 
-export async function setRealtimeCooldown(
+export async function setCooldownUntil(
   db: D1Database,
-  agencyId: string,
-  expiresAtMs: number
+  cacheKey: string,
+  expiresAtMs: number,
+  meta: Record<string, unknown> = {}
 ): Promise<void> {
   await db
     .prepare(
@@ -333,11 +338,29 @@ export async function setRealtimeCooldown(
          payload_json = excluded.payload_json`
     )
     .bind(
-      `${REALTIME_COOLDOWN_KEY_PREFIX}${agencyId}`,
+      cacheKey,
       expiresAtMs,
-      JSON.stringify({ agencyId, updatedAt: new Date().toISOString() })
+      JSON.stringify({ ...meta, updatedAt: new Date().toISOString() })
     )
     .run();
+}
+
+export async function getRealtimeCooldownRemainingMs(
+  db: D1Database,
+  agencyId: string,
+  nowMs = Date.now()
+): Promise<number> {
+  return getCooldownRemainingMs(db, `${REALTIME_COOLDOWN_KEY_PREFIX}${agencyId}`, nowMs);
+}
+
+export async function setRealtimeCooldown(
+  db: D1Database,
+  agencyId: string,
+  expiresAtMs: number
+): Promise<void> {
+  await setCooldownUntil(db, `${REALTIME_COOLDOWN_KEY_PREFIX}${agencyId}`, expiresAtMs, {
+    agencyId,
+  });
 }
 
 export async function upsertOrdinances(
@@ -453,4 +476,219 @@ export async function queryOrdinances(
     return filterEducationOrdinances(merged, params, 'live');
   }
   return filterEducationOrdinances(loaded.items, params, loaded.sourceMode);
+}
+
+interface RawBoardHealthRow {
+  board_url: string;
+  agency_id: string;
+  board_name: string;
+  last_checked_at: string | null;
+  last_ok_at: string | null;
+  last_item_count: number;
+  last_error: string | null;
+  consecutive_failures: number;
+  consecutive_zero_items: number;
+  last_top_post_url: string | null;
+}
+
+export async function recordBoardHealthBatch(
+  db: D1Database,
+  reports: BoardHealthReportItem[]
+): Promise<number> {
+  if (reports.length === 0) return 0;
+  const nowIso = new Date().toISOString();
+  const stmts: D1PreparedStatement[] = [];
+
+  for (const item of reports) {
+    const checkedAt = item.checkedAt?.trim() || nowIso;
+    const errText = item.errorMessage?.trim() ? item.errorMessage.trim().slice(0, 400) : null;
+    const itemCount = Math.max(0, Math.trunc(Number(item.itemCount) || 0));
+    const topUrl = item.topPostUrl?.trim() || null;
+
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO board_health
+           (board_url, agency_id, board_name, last_checked_at, last_ok_at, last_item_count, last_error, consecutive_failures, consecutive_zero_items, last_top_post_url, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(board_url) DO UPDATE SET
+             agency_id = excluded.agency_id,
+             board_name = excluded.board_name,
+             last_checked_at = excluded.last_checked_at,
+             last_ok_at = CASE WHEN excluded.last_error IS NULL THEN excluded.last_checked_at ELSE board_health.last_ok_at END,
+             last_item_count = excluded.last_item_count,
+             last_error = excluded.last_error,
+             consecutive_failures = CASE WHEN excluded.last_error IS NOT NULL THEN board_health.consecutive_failures + 1 ELSE 0 END,
+             consecutive_zero_items = CASE WHEN excluded.last_error IS NULL AND excluded.last_item_count = 0 THEN board_health.consecutive_zero_items + 1 ELSE 0 END,
+             last_top_post_url = COALESCE(excluded.last_top_post_url, board_health.last_top_post_url),
+             updated_at = excluded.updated_at`
+        )
+        .bind(
+          item.boardUrl,
+          item.agencyId,
+          item.boardName,
+          checkedAt,
+          errText ? null : checkedAt,
+          itemCount,
+          errText,
+          errText ? 1 : 0,
+          errText === null && itemCount === 0 ? 1 : 0,
+          topUrl,
+          nowIso
+        )
+    );
+  }
+
+  for (let i = 0; i < stmts.length; i += 50) {
+    await db.batch(stmts.slice(i, i + 50));
+  }
+  return reports.length;
+}
+
+export async function loadBoardHealthMap(
+  db: D1Database
+): Promise<Map<string, RawBoardHealthRow>> {
+  const result = new Map<string, RawBoardHealthRow>();
+  try {
+    const res = await db
+      .prepare(
+        `SELECT board_url, agency_id, board_name, last_checked_at, last_ok_at,
+                last_item_count, last_error, consecutive_failures, consecutive_zero_items, last_top_post_url
+         FROM board_health`
+      )
+      .all<RawBoardHealthRow>();
+    for (const row of res.results ?? []) {
+      if (row.board_url) {
+        result.set(row.board_url, row);
+      }
+    }
+  } catch {
+    // Migration 0003 might not yet be applied on first boot
+  }
+  return result;
+}
+
+function classifyBoardHealthStatus(row: RawBoardHealthRow | undefined): BoardHealthStatus {
+  if (!row || !row.last_checked_at) return 'never_checked';
+  if (row.last_error !== null || Number(row.consecutive_failures) >= 1) return 'error';
+  if (Number(row.consecutive_zero_items) >= 3) return 'warning_zero';
+  return 'healthy';
+}
+
+const STATUS_SEVERITY_RANK: Record<BoardHealthStatus, number> = {
+  error: 0,
+  warning_zero: 1,
+  never_checked: 2,
+  healthy: 3,
+};
+
+export async function getBoardHealthSummary(
+  db: D1Database,
+  allKnownBoards: Array<{ agencyId: string; boardUrl: string; boardName: string }>,
+  options: { agencyId?: string; onlyIssues?: boolean } = {}
+): Promise<BoardHealthSummaryResponse> {
+  const rowMap = await loadBoardHealthMap(db);
+  const filteredKnown = options.agencyId
+    ? allKnownBoards.filter((b) => b.agencyId === options.agencyId)
+    : allKnownBoards;
+
+  let healthyBoards = 0;
+  let warningZeroBoards = 0;
+  let errorBoards = 0;
+  let neverCheckedBoards = 0;
+  const entries: BoardHealthEntry[] = [];
+
+  for (const board of filteredKnown) {
+    const row = rowMap.get(board.boardUrl);
+    const status = classifyBoardHealthStatus(row);
+    if (status === 'healthy') healthyBoards += 1;
+    else if (status === 'warning_zero') warningZeroBoards += 1;
+    else if (status === 'error') errorBoards += 1;
+    else neverCheckedBoards += 1;
+
+    if (options.onlyIssues && status !== 'error' && status !== 'warning_zero') {
+      continue;
+    }
+
+    entries.push({
+      boardUrl: board.boardUrl,
+      agencyId: board.agencyId,
+      boardName: row?.board_name || board.boardName,
+      lastCheckedAt: row?.last_checked_at ?? null,
+      lastOkAt: row?.last_ok_at ?? null,
+      lastItemCount: Number(row?.last_item_count ?? 0),
+      lastError: row?.last_error ?? null,
+      consecutiveFailures: Number(row?.consecutive_failures ?? 0),
+      consecutiveZeroItems: Number(row?.consecutive_zero_items ?? 0),
+      lastTopPostUrl: row?.last_top_post_url ?? null,
+      status,
+    });
+  }
+
+  entries.sort(
+    (a, b) =>
+      STATUS_SEVERITY_RANK[a.status] - STATUS_SEVERITY_RANK[b.status] ||
+      (a.lastCheckedAt ?? '').localeCompare(b.lastCheckedAt ?? '') ||
+      a.agencyId.localeCompare(b.agencyId)
+  );
+
+  return {
+    ok: true,
+    totalBoards: filteredKnown.length,
+    healthyBoards,
+    warningZeroBoards,
+    errorBoards,
+    neverCheckedBoards,
+    items: entries,
+  };
+}
+
+export async function selectStaleBoardsForWatch(
+  db: D1Database,
+  allKnownBoards: Array<{ agencyId: string; boardUrl: string; boardName: string }>,
+  limit: number,
+  agencyIds?: string[]
+): Promise<Array<{ agencyId: string; boardUrl: string; boardName: string; prevTopPostUrl: string | null }>> {
+  const rowMap = await loadBoardHealthMap(db);
+  const targetSet = agencyIds && agencyIds.length > 0 ? new Set(agencyIds) : null;
+
+  // Group and round-robin order so never-checked ties spread across all 18 agencies evenly
+  const byAgency = new Map<string, Array<{ agencyId: string; boardUrl: string; boardName: string }>>();
+  for (const board of allKnownBoards) {
+    if (targetSet && !targetSet.has(board.agencyId)) continue;
+    const list = byAgency.get(board.agencyId) ?? [];
+    list.push(board);
+    byAgency.set(board.agencyId, list);
+  }
+  const interleaved: Array<{ agencyId: string; boardUrl: string; boardName: string; rrIdx: number }> = [];
+  const agencyLists = Array.from(byAgency.values());
+  const maxPerAgency = Math.max(0, ...agencyLists.map((l) => l.length));
+  for (let i = 0; i < maxPerAgency; i += 1) {
+    for (const list of agencyLists) {
+      if (i < list.length) {
+        interleaved.push({ ...list[i], rrIdx: interleaved.length });
+      }
+    }
+  }
+
+  return interleaved
+    .map((board) => {
+      const row = rowMap.get(board.boardUrl);
+      return {
+        agencyId: board.agencyId,
+        boardUrl: board.boardUrl,
+        boardName: board.boardName,
+        lastCheckedAt: row?.last_checked_at ?? '',
+        prevTopPostUrl: row?.last_top_post_url ?? null,
+        rrIdx: board.rrIdx,
+      };
+    })
+    .sort((a, b) => a.lastCheckedAt.localeCompare(b.lastCheckedAt) || a.rrIdx - b.rrIdx)
+    .slice(0, Math.max(0, limit))
+    .map(({ agencyId, boardUrl, boardName, prevTopPostUrl }) => ({
+      agencyId,
+      boardUrl,
+      boardName,
+      prevTopPostUrl,
+    }));
 }

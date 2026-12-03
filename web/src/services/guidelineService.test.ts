@@ -331,4 +331,60 @@ describe('ApiGuidelineService', () => {
       '유효하지 않은 수집 실행 토큰입니다.'
     );
   });
+
+  it('fetches board health telemetry and triggers admin lightweight board watch', async () => {
+    const mockService = new MockGuidelineService();
+    expect(await mockService.getBoardHealth()).toBeNull();
+    expect(await mockService.triggerBoardWatch('tok')).toBeNull();
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/board-health')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            totalBoards: 211,
+            healthyBoards: 200,
+            warningZeroBoards: 2,
+            errorBoards: 1,
+            neverCheckedBoards: 8,
+            items: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/api/admin/board-watch/run') && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            checkedBoards: 36,
+            changedAgencies: ['seoul'],
+            dispatched: true,
+            dispatchReason: 'dispatched',
+            errorBoards: 0,
+            warningZeroBoards: 0,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    vi.stubGlobal('fetch', fetchMock);
+    const service = new ApiGuidelineService('http://127.0.0.1:8787');
+    const health = await service.getBoardHealth({ onlyIssues: true });
+    expect(health.totalBoards).toBe(211);
+    expect(health.errorBoards).toBe(1);
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('onlyIssues=1');
+
+    const watch = await service.triggerBoardWatch('crawl-secret-ok', {
+      maxBoards: 36,
+      triggerDispatch: true,
+    });
+    expect(watch.checkedBoards).toBe(36);
+    expect(watch.changedAgencies).toEqual(['seoul']);
+    expect(new Headers(fetchMock.mock.calls[1]?.[1]?.headers).get('X-Crawl-Token')).toBe(
+      'crawl-secret-ok'
+    );
+  });
 });

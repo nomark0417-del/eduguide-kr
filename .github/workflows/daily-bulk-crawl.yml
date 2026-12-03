@@ -28,14 +28,54 @@ concurrency:
 
 jobs:
   crawl:
-    name: Crawl Public Portals & Sync D1 Full-Text
+    name: Crawl Shard (${{ matrix.shard_label }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard_label: central-capital-south
+            shard_agencies: 'moe,seoul,busan'
+          - shard_label: metro-east-west
+            shard_agencies: 'daegu,incheon,gwangju'
+          - shard_label: metro-central
+            shard_agencies: 'daejeon,ulsan,sejong'
+          - shard_label: north-central
+            shard_agencies: 'gyeonggi,gangwon,chungbuk'
+          - shard_label: southwest
+            shard_agencies: 'chungnam,jeonbuk,jeonnam'
+          - shard_label: southeast-island
+            shard_agencies: 'gyeongbuk,gyeongnam,jeju'
     steps:
+      - name: Check shard target intersection
+        id: scope
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          req = (os.environ.get("REQ_AGENCIES") or "all").strip()
+          shard = [x.strip() for x in os.environ["SHARD_AGENCIES"].split(",") if x.strip()]
+          if not req or req.lower() == "all":
+              matched = shard
+          else:
+              req_set = {x.strip() for x in req.split(",") if x.strip()}
+              matched = [a for a in shard if a in req_set]
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"should_run={'true' if matched else 'false'}\n")
+              fh.write(f"agencies={','.join(matched)}\n")
+          PY
+        env:
+          REQ_AGENCIES: ${{ github.event.inputs.agencies || 'all' }}
+          SHARD_AGENCIES: ${{ matrix.shard_agencies }}
+
       - name: Checkout repository
+        if: steps.scope.outputs.should_run == 'true'
         uses: actions/checkout@v4
 
       - name: Validate CRAWL_ADMIN_TOKEN secret
+        if: steps.scope.outputs.should_run == 'true'
         shell: bash
         env:
           CRAWL_TOKEN: ${{ secrets.CRAWL_ADMIN_TOKEN }}
@@ -46,6 +86,7 @@ jobs:
           fi
 
       - name: Setup Python
+        if: steps.scope.outputs.should_run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -53,16 +94,18 @@ jobs:
           cache-dependency-path: 'backend/requirements.txt'
 
       - name: Install backend crawler & parser dependencies
+        if: steps.scope.outputs.should_run == 'true'
         run: python -m pip install --upgrade pip && pip install -r backend/requirements.txt
 
-      - name: Run Python full-text crawler & sync remote D1
+      - name: Run shard full-text crawler & sync remote D1
+        if: steps.scope.outputs.should_run == 'true'
         shell: bash
         env:
           PYTHONPATH: backend
           PYTHONUTF8: '1'
           CRAWL_ADMIN_TOKEN: ${{ secrets.CRAWL_ADMIN_TOKEN }}
         run: |
-          AGENCIES="${{ github.event.inputs.agencies || 'all' }}"
+          AGENCIES="${{ steps.scope.outputs.agencies }}"
           MAX_PAGES="${{ github.event.inputs.max_pages || '5' }}"
           MAX_DOCS="${{ github.event.inputs.max_docs_per_agency || '60' }}"
           python -m app.cli.bulk_sync_d1 \
@@ -70,7 +113,53 @@ jobs:
             --agencies "$AGENCIES" \
             --max-pages "$MAX_PAGES" \
             --max-docs-per-agency "$MAX_DOCS" \
-            --batch-size 5
+            --batch-size 5 \
+            --delay 0.1 \
+            --no-sync-ordinances \
+            --skip-batch-summary
+
+  finalize:
+    name: Sync Ordinances & Finalize Batch Summary
+    needs: [crawl]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate CRAWL_ADMIN_TOKEN secret
+        shell: bash
+        env:
+          CRAWL_TOKEN: ${{ secrets.CRAWL_ADMIN_TOKEN }}
+        run: |
+          if [ -z "$CRAWL_TOKEN" ]; then
+            echo "::error::Missing CRAWL_ADMIN_TOKEN in GitHub Actions secrets."
+            exit 1
+          fi
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'backend/requirements.txt'
+
+      - name: Install backend crawler dependencies
+        run: python -m pip install --upgrade pip && pip install -r backend/requirements.txt
+
+      - name: Sync 17-agency ordinances & finalize D1 summary
+        shell: bash
+        env:
+          PYTHONPATH: backend
+          PYTHONUTF8: '1'
+          CRAWL_ADMIN_TOKEN: ${{ secrets.CRAWL_ADMIN_TOKEN }}
+        run: |
+          AGENCIES="${{ github.event.inputs.agencies || 'all' }}"
+          python -m app.cli.bulk_sync_d1 \
+            --worker-url https://eduguide-kr.nomark0417.workers.dev \
+            --agencies "$AGENCIES" \
+            --finalize-only
 
       - name: Verify live batch summary
         run: |

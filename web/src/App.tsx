@@ -30,6 +30,7 @@ import { guidelineService } from './services/guidelineService';
 import type {
   AppTab,
   BackendHealthResponse,
+  BoardHealthSummaryResponse,
   BulkCrawlDispatchRequest,
   CrawlBatchSummary,
   CrawlIngestedDocSummary,
@@ -250,6 +251,10 @@ export function App() {
   const [bulkActionsUrl, setBulkActionsUrl] = useState<string>(
     'https://github.com/nomark0417-del/eduguide-kr/actions/workflows/daily-bulk-crawl.yml'
   );
+  const [boardHealth, setBoardHealth] =
+    useState<BoardHealthSummaryResponse | null>(null);
+  const [isRunningBoardWatch, setIsRunningBoardWatch] = useState(false);
+  const [boardWatchMessage, setBoardWatchMessage] = useState<string | null>(null);
   const bulkPollTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -280,7 +285,8 @@ export function App() {
       guidelineService.getAllGuidelines(),
       guidelineService.listLawBundles(),
       guidelineService.getBatchSummary(),
-    ]).then(([health, docs, bundles, summary]) => {
+      guidelineService.getBoardHealth().catch(() => null),
+    ]).then(([health, docs, bundles, summary, healthSummary]) => {
       if (cancelled) return;
       setBackendHealth(health);
       if (health?.status === 'ok') {
@@ -312,6 +318,7 @@ export function App() {
       }
       if (bundles.length > 0) setLawBundles(bundles);
       if (summary) setBatchSummary(summary);
+      if (healthSummary) setBoardHealth(healthSummary);
     });
 
     return () => {
@@ -893,6 +900,61 @@ export function App() {
     }
   };
 
+  const handleRefreshBoardHealth = useCallback(async () => {
+    if (connectionMode !== 'api_live') return;
+    try {
+      const summary = await guidelineService.getBoardHealth();
+      if (summary) setBoardHealth(summary);
+    } catch {
+      // Non-fatal diagnostics fetch
+    }
+  }, [connectionMode]);
+
+  const handleTriggerBoardWatch = async (
+    adminToken: string,
+    agencyIds?: string[]
+  ) => {
+    if (isRunningBoardWatch) return;
+    if (connectionMode !== 'api_live') {
+      setToastMessage('백엔드에 연결된 상태에서만 경량 감시를 실행할 수 있습니다.');
+      return;
+    }
+    setIsRunningBoardWatch(true);
+    setBoardWatchMessage('부서별 게시판 1페이지 경량 감시 중...');
+    try {
+      const res = await guidelineService.triggerBoardWatch(adminToken, {
+        maxBoards: 36,
+        triggerDispatch: true,
+        ...(agencyIds && agencyIds.length > 0 ? { agencyIds } : {}),
+      });
+      if (!res) {
+        setBoardWatchMessage('로컬 목업 모드에서는 경량 감시를 실행할 수 없습니다.');
+        return;
+      }
+      const changedText =
+        res.changedAgencies.length > 0
+          ? `신규 글 감지 기관: ${res.changedAgencies.join(', ')}`
+          : '신규 변경 기관 없음';
+      const dispatchText = res.dispatched
+        ? ' · Python 본문 수집 자동 트리거 완료'
+        : res.dispatchReason === 'cooldown_active'
+          ? ' · 자동 트리거 쿨다운 대기 중'
+          : '';
+      const msg = `${res.checkedBoards}개 게시판 점검 완료 (${changedText}${dispatchText})`;
+      setBoardWatchMessage(msg);
+      setToastMessage(msg);
+      const updatedHealth = await guidelineService.getBoardHealth().catch(() => null);
+      if (updatedHealth) setBoardHealth(updatedHealth);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : '경량 목록 감시 중 오류가 발생했습니다.';
+      setBoardWatchMessage(msg);
+      setToastMessage(msg);
+    } finally {
+      setIsRunningBoardWatch(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-[#F7F8FA] pb-24 text-slate-900">
       <Header
@@ -1157,6 +1219,13 @@ export function App() {
             bulkCrawlRuns={bulkCrawlRuns}
             bulkActionsUrl={bulkActionsUrl}
             githubDispatchMode={backendHealth?.modes?.githubDispatch}
+            boardHealth={boardHealth}
+            isRunningBoardWatch={isRunningBoardWatch}
+            boardWatchMessage={boardWatchMessage}
+            onRefreshBoardHealth={() => void handleRefreshBoardHealth()}
+            onTriggerBoardWatch={(tok, agencyIds) =>
+              void handleTriggerBoardWatch(tok, agencyIds)
+            }
             onDispatchBulkCrawl={(req, tok) =>
               void handleDispatchBulkCrawl(req, tok)
             }

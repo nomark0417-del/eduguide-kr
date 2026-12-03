@@ -9,7 +9,7 @@ import ssl
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, List, Optional, Sequence, Set
 from urllib.parse import parse_qs, unquote_plus, urlencode, urljoin, urlparse, urlunparse
 
 import certifi
@@ -122,6 +122,16 @@ class DiscoveredGuidelineFile:
     source_channel: str = "agency_portal"
     year: int = 2026
     effective_date: str = "2026-03-01"
+
+
+@dataclass
+class BoardCrawlStat:
+    board_url: str
+    agency_id: str
+    board_name: str
+    item_count: int = 0
+    error_message: Optional[str] = None
+    top_post_url: Optional[str] = None
 
 
 def build_crawler_ssl_context() -> ssl.SSLContext:
@@ -895,18 +905,34 @@ class PortalCrawler:
         per_board_cap: int,
         delay_seconds: float,
         board_sem: asyncio.Semaphore,
-    ) -> tuple[int, List[DiscoveredGuidelineFile], List[str], List[str]]:
+        existing_urls: Optional[Set[str]] = None,
+    ) -> tuple[int, List[DiscoveredGuidelineFile], List[str], List[str], BoardCrawlStat]:
         async with board_sem:
+            board_name = BOARD_LABEL_MAP.get(board_url, f"{agency_name} 공개 자료실")
             try:
                 safe_board = assert_public_url(board_url)
             except SecurityPolicyError as exc:
-                return board_idx, [], [f"{board_url} ({exc})"], []
+                err_msg = f"{board_url} ({exc})"
+                return (
+                    board_idx,
+                    [],
+                    [err_msg],
+                    [],
+                    BoardCrawlStat(
+                        board_url=board_url,
+                        agency_id=agency_id,
+                        board_name=board_name,
+                        item_count=0,
+                        error_message=err_msg,
+                    ),
+                )
 
-            board_name = BOARD_LABEL_MAP.get(board_url, f"{agency_name} 공개 자료실")
             board_items: List[DiscoveredGuidelineFile] = []
             board_errors: List[str] = []
             seen_post_urls: set[str] = set()
             seen_file_urls: set[str] = set()
+            known_total = 0
+            top_post_url: Optional[str] = None
             max_files_per_post = 3
             detail_sem = asyncio.Semaphore(3)
 
@@ -923,8 +949,15 @@ class PortalCrawler:
                     board_errors.append(f"{agency_id} ({page_url}): {exc}")
                     break
 
-                found_new_on_page = False
-                direct_limit = per_board_cap - len(board_items)
+                known_on_page = 0
+                unseen_on_page = 0
+                had_new_posts_on_page = False
+
+                direct_limit = (
+                    max(per_board_cap * 3, 15)
+                    if existing_urls
+                    else (per_board_cap - len(board_items))
+                )
                 direct_items = extract_links_from_html(
                     html=resp.text,
                     base_url=page_url,
@@ -935,10 +968,18 @@ class PortalCrawler:
                 for item in direct_items:
                     if is_site_chrome_noise(f"{item.title} {item.file_name} {item.file_url}"):
                         continue
+                    if top_post_url is None:
+                        top_post_url = item.file_url
+                    if existing_urls and item.file_url in existing_urls:
+                        if item.file_url not in seen_file_urls:
+                            seen_file_urls.add(item.file_url)
+                            known_on_page += 1
+                            known_total += 1
+                        continue
                     if item.file_url not in seen_file_urls and len(board_items) < per_board_cap:
                         seen_file_urls.add(item.file_url)
                         board_items.append(item)
-                        found_new_on_page = True
+                        unseen_on_page += 1
 
                 remaining = per_board_cap - len(board_items)
                 if remaining > 0:
@@ -954,7 +995,9 @@ class PortalCrawler:
                     for post_url, _ in new_posts:
                         seen_post_urls.add(post_url)
                     if new_posts:
-                        found_new_on_page = True
+                        if top_post_url is None:
+                            top_post_url = new_posts[0][0]
+                        had_new_posts_on_page = True
                         per_post_limit = min(max_files_per_post, remaining)
                         detail_results = await asyncio.gather(
                             *(
@@ -975,17 +1018,37 @@ class PortalCrawler:
                             if detail_err:
                                 board_errors.append(detail_err)
                             for item in detail_items:
+                                if existing_urls and item.file_url in existing_urls:
+                                    if item.file_url not in seen_file_urls:
+                                        seen_file_urls.add(item.file_url)
+                                        known_on_page += 1
+                                        known_total += 1
+                                    continue
                                 if (
                                     item.file_url not in seen_file_urls
                                     and len(board_items) < per_board_cap
                                 ):
                                     seen_file_urls.add(item.file_url)
                                     board_items.append(item)
+                                    unseen_on_page += 1
 
-                if not found_new_on_page:
+                hit_known_watermark = (
+                    existing_urls is not None
+                    and unseen_on_page == 0
+                    and known_on_page >= 3
+                )
+                if hit_known_watermark or (not had_new_posts_on_page and unseen_on_page == 0):
                     break
 
-            return board_idx, board_items, [], board_errors
+            stat = BoardCrawlStat(
+                board_url=board_url,
+                agency_id=agency_id,
+                board_name=board_name,
+                item_count=len(board_items) + known_total,
+                error_message=board_errors[0] if board_errors else None,
+                top_post_url=top_post_url,
+            )
+            return board_idx, board_items, [], board_errors, stat
 
     async def discover_agency_files(
         self,
@@ -996,6 +1059,8 @@ class PortalCrawler:
         on_agency_done: Optional[Callable[[str, int, int], None]] = None,
         agency_concurrency: int = 8,
         board_concurrency: int = 3,
+        existing_urls: Optional[Set[str]] = None,
+        board_stats_out: Optional[List[BoardCrawlStat]] = None,
     ) -> tuple[List[DiscoveredGuidelineFile], List[str], List[str]]:
         targets = [
             a for a in AGENCIES if not agency_ids or a["id"] in agency_ids
@@ -1008,13 +1073,13 @@ class PortalCrawler:
 
         async def _crawl_single_agency(
             agency: dict,
-        ) -> tuple[List[DiscoveredGuidelineFile], List[str], List[str]]:
+        ) -> tuple[List[DiscoveredGuidelineFile], List[str], List[str], List[BoardCrawlStat]]:
             async with semaphore:
                 board_urls = agency.get("boardUrls", [])
                 if not board_urls:
                     if on_agency_done is not None:
                         on_agency_done(agency["id"], 0, 0)
-                    return [], [], []
+                    return [], [], [], []
 
                 board_quota = max(
                     3, math.ceil(max_docs_per_agency / max(1, len(board_urls)))
@@ -1037,6 +1102,7 @@ class PortalCrawler:
                                 per_board_cap=per_board_cap,
                                 delay_seconds=delay_seconds,
                                 board_sem=board_sem,
+                                existing_urls=existing_urls,
                             )
                             for idx, board_url in enumerate(board_urls)
                         )
@@ -1046,6 +1112,7 @@ class PortalCrawler:
                 per_board_items = [r[1] for r in board_results_sorted]
                 agency_blocked = [u for r in board_results_sorted for u in r[2]]
                 agency_errors = [e for r in board_results_sorted for e in r[3]]
+                agency_stats = [r[4] for r in board_results_sorted]
 
                 final_items = _round_robin_merge(per_board_items, max_docs_per_agency)
                 logger.info(
@@ -1056,15 +1123,17 @@ class PortalCrawler:
                 )
                 if on_agency_done is not None:
                     on_agency_done(agency["id"], len(final_items), len(agency_errors))
-                return final_items, agency_blocked, agency_errors
+                return final_items, agency_blocked, agency_errors, agency_stats
 
         results = await asyncio.gather(
             *(_crawl_single_agency(agency) for agency in targets)
         )
-        for agency_items, agency_blocked, agency_errors in results:
+        for agency_items, agency_blocked, agency_errors, agency_stats in results:
             discovered.extend(agency_items)
             blocked_urls.extend(agency_blocked)
             errors.extend(agency_errors)
+            if board_stats_out is not None:
+                board_stats_out.extend(agency_stats)
 
         return discovered, blocked_urls, errors
 

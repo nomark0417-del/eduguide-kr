@@ -39,6 +39,22 @@ function createMemoryD1(): D1Database {
   const batches = new Map<string, { id: string; created_at: string; summary_json: string }>();
   const lawCache = new Map<string, { cache_key: string; expires_at: number; payload_json: string }>();
   const ordinances = new Map<string, { id: string; agency_id: string; promulgation_date: string; payload_json: string }>();
+  const boardHealth = new Map<
+    string,
+    {
+      board_url: string;
+      agency_id: string;
+      board_name: string;
+      last_checked_at: string | null;
+      last_ok_at: string | null;
+      last_item_count: number;
+      last_error: string | null;
+      consecutive_failures: number;
+      consecutive_zero_items: number;
+      last_top_post_url: string | null;
+      updated_at: string;
+    }
+  >();
 
   const execRun = async (sql: string, params: unknown[]) => {
     const norm = sql.replace(/\s+/g, ' ').trim();
@@ -93,6 +109,52 @@ function createMemoryD1(): D1Database {
           ordinances.delete(key);
         }
       }
+      return { success: true, meta: emptyMeta };
+    }
+    if (norm.startsWith('INSERT INTO board_health')) {
+      const [
+        board_url,
+        agency_id,
+        board_name,
+        last_checked_at,
+        ,
+        last_item_count,
+        last_error,
+        ,
+        ,
+        last_top_post_url,
+        updated_at,
+      ] = params as [
+        string,
+        string,
+        string,
+        string,
+        string | null,
+        number,
+        string | null,
+        number,
+        number,
+        string | null,
+        string
+      ];
+      const existing = boardHealth.get(board_url);
+      const hasErr = last_error !== null;
+      boardHealth.set(board_url, {
+        board_url,
+        agency_id,
+        board_name,
+        last_checked_at,
+        last_ok_at: !hasErr ? last_checked_at : (existing?.last_ok_at ?? null),
+        last_item_count,
+        last_error,
+        consecutive_failures: hasErr ? (existing?.consecutive_failures ?? 0) + 1 : 0,
+        consecutive_zero_items:
+          !hasErr && last_item_count === 0
+            ? (existing?.consecutive_zero_items ?? 0) + 1
+            : 0,
+        last_top_post_url: last_top_post_url ?? existing?.last_top_post_url ?? null,
+        updated_at,
+      });
       return { success: true, meta: emptyMeta };
     }
     return { success: true, meta: emptyMeta };
@@ -181,6 +243,10 @@ function createMemoryD1(): D1Database {
                 b.id.localeCompare(a.id)
             )
             .map((r) => ({ payload_json: r.payload_json }));
+          return { success: true, meta: emptyMeta, results: list as T[] };
+        }
+        if (norm.includes('FROM board_health')) {
+          const list = Array.from(boardHealth.values());
           return { success: true, meta: emptyMeta, results: list as T[] };
         }
         return { success: true, meta: emptyMeta, results: [] };
@@ -2112,6 +2178,256 @@ describe('GitHub Actions bulk crawl dispatch proxy', () => {
       const forbiddenBody = await forbiddenDispatch.text();
       expect(forbiddenBody).not.toContain('ghp_super_secret_do_not_leak');
       expect(forbiddenBody).toContain('Actions');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe('Board health telemetry and lightweight hourly watch', () => {
+  it('enforces X-Crawl-Token on /api/admin/board-health/report, tracks zero-item warnings & errors across 211 boards, and serves /api/board-health', async () => {
+    const env = makeTestEnv();
+    const unauth = await worker.fetch(
+      new Request('https://worker.test/api/admin/board-health/report', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reports: [] }),
+      }),
+      env,
+      dummyCtx
+    );
+    expect(unauth.status).toBe(403);
+
+    const moeBoard = AGENCIES_WITH_BOARDS[0].boardUrls[0];
+    const seoulBoard = AGENCIES_WITH_BOARDS[1].boardUrls[0];
+    const busanBoard = AGENCIES_WITH_BOARDS[2].boardUrls[0];
+
+    // Send 3 consecutive zero-item reports for seoulBoard + 1 error for busanBoard + healthy for moeBoard
+    for (let round = 0; round < 3; round += 1) {
+      const rep = await worker.fetch(
+        new Request('https://worker.test/api/admin/board-health/report', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Crawl-Token': 'crawl-secret-ok',
+          },
+          body: JSON.stringify({
+            reports: [
+              {
+                boardUrl: moeBoard,
+                agencyId: 'moe',
+                boardName: BOARD_LABELS[moeBoard] ?? '교육부',
+                itemCount: 5,
+                topPostUrl: 'https://www.moe.go.kr/boardCnts/viewRenew.do?boardID=316&boardSeq=100',
+              },
+              {
+                boardUrl: seoulBoard,
+                agencyId: 'seoul',
+                boardName: BOARD_LABELS[seoulBoard] ?? '서울',
+                itemCount: 0,
+              },
+              ...(round === 2
+                ? [
+                    {
+                      boardUrl: busanBoard,
+                      agencyId: 'busan',
+                      boardName: BOARD_LABELS[busanBoard] ?? '부산',
+                      itemCount: 0,
+                      errorMessage: 'HTTP 503 Service Unavailable',
+                    },
+                  ]
+                : []),
+            ],
+          }),
+        }),
+        env,
+        dummyCtx
+      );
+      expect(rep.status).toBe(200);
+    }
+
+    const summaryResp = await worker.fetch(
+      new Request('https://worker.test/api/board-health?onlyIssues=1'),
+      env,
+      dummyCtx
+    );
+    expect(summaryResp.status).toBe(200);
+    const summaryJson = (await summaryResp.json()) as {
+      ok: boolean;
+      totalBoards: number;
+      healthyBoards: number;
+      warningZeroBoards: number;
+      errorBoards: number;
+      neverCheckedBoards: number;
+      items: Array<{
+        boardUrl: string;
+        status: string;
+        consecutiveZeroItems: number;
+        consecutiveFailures: number;
+      }>;
+    };
+    expect(summaryJson.ok).toBe(true);
+    expect(summaryJson.totalBoards).toBe(211);
+    expect(summaryJson.healthyBoards).toBe(1);
+    expect(summaryJson.warningZeroBoards).toBe(1);
+    expect(summaryJson.errorBoards).toBe(1);
+    expect(summaryJson.neverCheckedBoards).toBe(208);
+
+    const busanEntry = summaryJson.items.find((i) => i.boardUrl === busanBoard);
+    const seoulEntry = summaryJson.items.find((i) => i.boardUrl === seoulBoard);
+    expect(busanEntry?.status).toBe('error');
+    expect(busanEntry?.consecutiveFailures).toBe(1);
+    expect(seoulEntry?.status).toBe('warning_zero');
+    expect(seoulEntry?.consecutiveZeroItems).toBe(3);
+    // Healthy moeBoard excluded when onlyIssues=1
+    expect(summaryJson.items.some((i) => i.boardUrl === moeBoard)).toBe(false);
+  });
+
+  it('runs lightweight board watch prioritizing stale boards and auto-dispatches ONLY changed agencies with cooldown protection', async () => {
+    const env = makeTestEnv({
+      GITHUB_DISPATCH_TOKEN: 'ghp_watch_secret_token',
+    } as Partial<WorkerEnv>);
+
+    const moeBoard = AGENCIES_WITH_BOARDS[0].boardUrls[0];
+    const seoulBoard = AGENCIES_WITH_BOARDS[1].boardUrls[0];
+
+    // Pre-seed moeBoard & seoulBoard baselines with an older top_post_url and all other 209 boards as recently checked
+    const seedReports = AGENCIES_WITH_BOARDS.flatMap((ag) =>
+      ag.boardUrls.map((url) => ({
+        boardUrl: url,
+        agencyId: ag.id,
+        boardName: BOARD_LABELS[url] ?? ag.name,
+        itemCount: 3,
+        topPostUrl:
+          url === moeBoard
+            ? 'https://www.moe.go.kr/boardCnts/viewRenew.do?boardID=316&boardSeq=100'
+            : `${url}#top-1`,
+        checkedAt:
+          url === moeBoard || url === seoulBoard
+            ? '2026-12-03T00:00:00.000Z'
+            : '2026-12-04T08:00:00.000Z',
+      }))
+    );
+
+    const seedResp = await worker.fetch(
+      new Request('https://worker.test/api/admin/board-health/report', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Crawl-Token': 'crawl-secret-ok',
+        },
+        body: JSON.stringify({ reports: seedReports }),
+      }),
+      env,
+      dummyCtx
+    );
+    expect(seedResp.status).toBe(200);
+
+    const dispatchedPayloads: Array<{ url: string; body: string }> = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const reqUrl = String(input);
+      if (reqUrl.includes('/dispatches')) {
+        dispatchedPayloads.push({
+          url: reqUrl,
+          body: typeof init?.body === 'string' ? init.body : '',
+        });
+        return new Response(null, { status: 204 });
+      }
+      if (reqUrl.includes('/runs')) {
+        return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
+      }
+      // moeBoard now has a NEW top post (boardSeq=200), seoulBoard has direct/unchanged HTML
+      if (reqUrl === moeBoard) {
+        return new Response(
+          `<html><body><a href="#none" onclick="javascript:goView('316', '200', '0');">2026 신규 지침 공고</a></body></html>`,
+          { status: 200, headers: { 'Content-Type': 'text/html' } }
+        );
+      }
+      return new Response('<html><body><p>변경 없음</p></body></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    }) as typeof fetch;
+
+    try {
+      const watchResp = await worker.fetch(
+        new Request('https://worker.test/api/admin/board-watch/run', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Crawl-Token': 'crawl-secret-ok',
+          },
+          body: JSON.stringify({ maxBoards: 2, triggerDispatch: true }),
+        }),
+        env,
+        dummyCtx
+      );
+      expect(watchResp.status).toBe(200);
+      const watchJson = (await watchResp.json()) as {
+        ok: boolean;
+        checkedBoards: number;
+        changedAgencies: string[];
+        dispatched: boolean;
+      };
+      expect(watchJson.ok).toBe(true);
+      expect(watchJson.checkedBoards).toBe(2);
+      expect(watchJson.changedAgencies).toEqual(['moe']);
+      expect(watchJson.dispatched).toBe(true);
+      expect(dispatchedPayloads).toHaveLength(1);
+      expect(JSON.parse(dispatchedPayloads[0].body).inputs.agencies).toBe('moe');
+
+      // Second watch within cooldown does NOT double-dispatch GitHub Actions
+      const secondWatch = await worker.fetch(
+        new Request('https://worker.test/api/admin/board-watch/run', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Crawl-Token': 'crawl-secret-ok',
+          },
+          body: JSON.stringify({ maxBoards: 2, triggerDispatch: true }),
+        }),
+        env,
+        dummyCtx
+      );
+      expect(secondWatch.status).toBe(200);
+      const secondJson = (await secondWatch.json()) as { dispatched: boolean };
+      expect(secondJson.dispatched).toBe(false);
+      expect(dispatchedPayloads).toHaveLength(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('triggers runLightweightBoardWatch when scheduled cron is 30 * * * *', async () => {
+    const env = makeTestEnv();
+    const waitPromises: Array<Promise<unknown>> = [];
+    const scheduledCtx = {
+      waitUntil(p: Promise<unknown>) {
+        waitPromises.push(p);
+      },
+      passThroughOnException() {},
+      props: {},
+    } as unknown as ExecutionContext;
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response('<html><body><p>ok</p></body></html>', { status: 200 })) as typeof fetch;
+
+    try {
+      await worker.scheduled(
+        { cron: '30 * * * *', scheduledTime: Date.now(), noRetry() {} } as ScheduledController,
+        env,
+        scheduledCtx
+      );
+      await Promise.all(waitPromises);
+      const summaryResp = await worker.fetch(
+        new Request('https://worker.test/api/board-health'),
+        env,
+        dummyCtx
+      );
+      const summary = (await summaryResp.json()) as { healthyBoards: number };
+      expect(summary.healthyBoards).toBe(36);
     } finally {
       globalThis.fetch = originalFetch;
     }

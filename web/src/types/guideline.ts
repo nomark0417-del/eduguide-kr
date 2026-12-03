@@ -338,4 +338,51 @@ export interface BulkCrawlStatusResponse {
   runs: WorkflowRunSummary[];
 }
 
+export type BoardHealthStatus = 'healthy' | 'warning_zero' | 'error' | 'never_checked';
+
+export interface BoardHealthReportItem {
+  boardUrl: string;
+  agencyId: string;
+  boardName: string;
+  itemCount: number;
+  errorMessage?: string | null;
+  topPostUrl?: string | null;
+  checkedAt?: string;
+}
+
+export interface BoardHealthEntry {
+  boardUrl: string;
+  agencyId: string;
+  boardName: string;
+  lastCheckedAt: string | null;
+  lastOkAt: string | null;
+  lastItemCount: number;
+  lastError: string | null;
+  consecutiveFailures: number;
+  consecutiveZeroItems: number;
+  lastTopPostUrl: string | null;
+  status: BoardHealthStatus;
+}
+
+export interface BoardHealthSummaryResponse {
+  ok: boolean;
+  totalBoards: number;
+  healthyBoards: number;
+  warningZeroBoards: number;
+  errorBoards: number;
+  neverCheckedBoards: number;
+  items: BoardHealthEntry[];
+}
+
+export interface BoardWatchRunResponse {
+  ok: boolean;
+  checkedBoards: number;
+  changedAgencies: string[];
+  dispatched: boolean;
+  dispatchReason: string;
+  errorBoards: number;
+  warningZeroBoards: number;
+  actionsUrl?: string;
+}
+
 export type AppTab = 'search' | 'law' | 'files' | 'compare';

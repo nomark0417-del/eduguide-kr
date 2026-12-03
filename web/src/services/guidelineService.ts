@@ -3,6 +3,8 @@ import { CRAWL_BATCH_SUMMARY, MOCK_GUIDELINES } from '../data/mockGuidelines';
 import { MOCK_EDUCATION_ORDINANCES, MOCK_LAW_BUNDLES } from '../data/mockLaws';
 import type {
   BackendHealthResponse,
+  BoardHealthSummaryResponse,
+  BoardWatchRunResponse,
   BulkCrawlDispatchRequest,
   BulkCrawlDispatchResponse,
   BulkCrawlStatusResponse,
@@ -68,6 +70,18 @@ export interface GuidelineService {
   getBulkCrawlWorkflowStatus(
     adminToken?: string
   ): Promise<BulkCrawlStatusResponse | null>;
+  getBoardHealth(params?: {
+    agencyId?: string;
+    onlyIssues?: boolean;
+  }): Promise<BoardHealthSummaryResponse | null>;
+  triggerBoardWatch(
+    adminToken: string,
+    options?: {
+      maxBoards?: number;
+      triggerDispatch?: boolean;
+      agencyIds?: string[];
+    }
+  ): Promise<BoardWatchRunResponse | null>;
   askTelegramBot(query: string): Promise<TelegramBotReply>;
 }
 
@@ -217,6 +231,24 @@ export class MockGuidelineService implements GuidelineService {
   async getBulkCrawlWorkflowStatus(
     _adminToken?: string
   ): Promise<BulkCrawlStatusResponse | null> {
+    return null;
+  }
+
+  async getBoardHealth(_params?: {
+    agencyId?: string;
+    onlyIssues?: boolean;
+  }): Promise<BoardHealthSummaryResponse | null> {
+    return null;
+  }
+
+  async triggerBoardWatch(
+    _adminToken: string,
+    _options?: {
+      maxBoards?: number;
+      triggerDispatch?: boolean;
+      agencyIds?: string[];
+    }
+  ): Promise<BoardWatchRunResponse | null> {
     return null;
   }
 
@@ -579,6 +611,35 @@ export class ApiGuidelineService implements GuidelineService {
       '/api/admin/bulk-crawl/status',
       'GET',
       undefined,
+      adminToken
+    );
+  }
+
+  async getBoardHealth(params?: {
+    agencyId?: string;
+    onlyIssues?: boolean;
+  }): Promise<BoardHealthSummaryResponse> {
+    const search = new URLSearchParams();
+    if (params?.agencyId) search.set('agencyId', params.agencyId);
+    if (params?.onlyIssues) search.set('onlyIssues', '1');
+    const qs = search.toString();
+    return this.requestJson<BoardHealthSummaryResponse>(
+      `/api/board-health${qs ? `?${qs}` : ''}`
+    );
+  }
+
+  async triggerBoardWatch(
+    adminToken: string,
+    options: {
+      maxBoards?: number;
+      triggerDispatch?: boolean;
+      agencyIds?: string[];
+    } = {}
+  ): Promise<BoardWatchRunResponse> {
+    return this.requestAdminJson<BoardWatchRunResponse>(
+      '/api/admin/board-watch/run',
+      'POST',
+      options,
       adminToken
     );
   }
