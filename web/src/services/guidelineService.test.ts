@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiGuidelineService } from './guidelineService';
+import { ApiGuidelineService, MockGuidelineService } from './guidelineService';
 import type { SearchFilters } from '../types/guideline';
 
 const BASE_FILTERS: SearchFilters = {
@@ -236,5 +236,44 @@ describe('ApiGuidelineService', () => {
     await expect(service.triggerRealtimeCrawl({ agencyIds: ['moe'] })).rejects.toThrow(
       '(429): 약 80초 후 다시 시도해 주세요.'
     );
+  });
+
+  it('lists and filters regional education ordinances via mock fallback and /api/laws/ordinances', async () => {
+    const mock = new MockGuidelineService();
+    const seoulOrds = await mock.listOrdinances({
+      agencyId: 'seoul',
+      kind: '조례',
+      q: '학원',
+    });
+    expect(seoulOrds.items.length).toBeGreaterThanOrEqual(1);
+    expect(seoulOrds.items[0].agencyId).toBe('seoul');
+
+    const aliasOrds = await mock.listOrdinances({ q: '학운위' });
+    expect(aliasOrds.items.some((o) => o.agencyId === 'gyeonggi')).toBe(true);
+
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          totalCount: 1,
+          items: seoulOrds.items,
+          agencyCounts: { seoul: 1 },
+          sourceMode: 'd1',
+        }),
+        { status: 200 }
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const service = new ApiGuidelineService('http://127.0.0.1:8000');
+    const liveOrds = await service.listOrdinances({
+      agencyId: 'seoul',
+      kind: '조례',
+      q: '학운위',
+      limit: 30,
+    });
+    expect(liveOrds.totalCount).toBe(1);
+    const calledUrl = String(fetchMock.mock.calls[0][0]);
+    expect(calledUrl).toContain('/api/laws/ordinances?');
+    expect(calledUrl).toContain('agencyId=seoul');
+    expect(calledUrl).toContain('limit=30');
   });
 });

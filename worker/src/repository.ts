@@ -6,11 +6,7 @@ import type {
   GuidelineDocument,
   OrdinanceListResponse,
 } from '../../web/src/types/guideline';
-import {
-  expandTokenAliases,
-  normalizeKoreanSearchText,
-  tokenizeQuery,
-} from '../../web/src/utils/koreanText';
+import { filterEducationOrdinances } from '../../web/src/utils/law';
 
 const GENERIC_TITLE_STOPWORDS = new Set([
   '지침',
@@ -466,45 +462,5 @@ export async function queryOrdinances(
   params: { agencyId?: string; kind?: string; q?: string; limit?: number } = {}
 ): Promise<OrdinanceListResponse> {
   const all = await loadAllOrdinances(db);
-  const agencyId = (params.agencyId ?? '').trim();
-  const kind = (params.kind ?? '').trim();
-  const tokens = tokenizeQuery(params.q ?? '');
-  const limit = Math.min(200, Math.max(1, Number(params.limit ?? 50) || 50));
-
-  const queryMatched = all.filter((ord) => {
-    if (kind && kind !== 'all' && ord.ordinanceKind !== kind) {
-      return false;
-    }
-    if (tokens.length === 0) return true;
-    const raw = `${ord.agencyName} ${ord.title} ${ord.ordinanceKind} ${ord.revisionType}`.toLowerCase();
-    const norm = normalizeKoreanSearchText(raw);
-    return tokens.every((tok) => {
-      const lowerTok = tok.toLowerCase();
-      const normTok = normalizeKoreanSearchText(lowerTok);
-      if (raw.includes(lowerTok) || (normTok.length >= 2 && norm.includes(normTok))) {
-        return true;
-      }
-      return expandTokenAliases(lowerTok).some((alias) => {
-        const na = normalizeKoreanSearchText(alias);
-        return raw.includes(alias) || (na.length >= 2 && norm.includes(na));
-      });
-    });
-  });
-
-  const agencyCounts: Record<string, number> = {};
-  for (const ord of queryMatched) {
-    agencyCounts[ord.agencyId] = (agencyCounts[ord.agencyId] ?? 0) + 1;
-  }
-
-  const agencyFiltered =
-    agencyId && agencyId !== 'all'
-      ? queryMatched.filter((ord) => ord.agencyId === agencyId)
-      : queryMatched;
-
-  return {
-    totalCount: agencyFiltered.length,
-    items: agencyFiltered.slice(0, limit),
-    agencyCounts,
-    sourceMode: 'd1',
-  };
+  return filterEducationOrdinances(all, params, 'd1');
 }

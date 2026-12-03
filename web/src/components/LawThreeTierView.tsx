@@ -7,11 +7,12 @@ import {
   Eye,
   FileSpreadsheet,
   Info,
+  RefreshCw,
   Scale,
   Search,
   X,
 } from 'lucide-react';
-import { getAgencyById, GUIDELINE_CATEGORIES } from '../data/agencies';
+import { AGENCIES, getAgencyById, GUIDELINE_CATEGORIES } from '../data/agencies';
 import {
   LAW_LEVEL_META,
   LAW_SUGGESTED_QUERIES,
@@ -23,9 +24,10 @@ import type {
   LawBundle,
   LawClauseRef,
   LawSearchResponse,
+  OrdinanceListResponse,
   ThreeTierRow,
 } from '../types/guideline';
-import { formatLawThreeTierCsv, searchLawRows } from '../utils/law';
+import { formatLawThreeTierCsv, formatOrdinancesCsv, searchLawRows } from '../utils/law';
 import { triggerBrowserDownload } from '../utils/search';
 import { HighlightText } from './HighlightText';
 
@@ -116,7 +118,49 @@ export const LawThreeTierView: React.FC<LawThreeTierViewProps> = ({
   const [isRemoteSearching, setIsRemoteSearching] = useState(false);
   const [showApiSpec, setShowApiSpec] = useState(false);
   const [highlightedRowId, setHighlightedRowId] = useState<string | null>(null);
+  const [ordinAgencyId, setOrdinAgencyId] = useState<string>('all');
+  const [ordinKind, setOrdinKind] = useState<string>('all');
+  const [ordinancesData, setOrdinancesData] = useState<OrdinanceListResponse | null>(null);
+  const [isOrdinLoading, setIsOrdinLoading] = useState(false);
   const rowRefs = useRef<Record<string, HTMLElement | null>>({});
+
+  useEffect(() => {
+    let cancelled = false;
+    setIsOrdinLoading(true);
+    const timer = setTimeout(() => {
+      guidelineService
+        .listOrdinances({
+          agencyId: ordinAgencyId,
+          kind: ordinKind,
+          q: query.trim(),
+          limit: 60,
+        })
+        .then((res) => {
+          if (!cancelled) setOrdinancesData(res);
+        })
+        .finally(() => {
+          if (!cancelled) setIsOrdinLoading(false);
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [ordinAgencyId, ordinKind, query]);
+
+  const handleRefreshOrdinances = () => {
+    setIsOrdinLoading(true);
+    guidelineService
+      .listOrdinances({
+        agencyId: ordinAgencyId,
+        kind: ordinKind,
+        q: query.trim(),
+        limit: 60,
+        refresh: true,
+      })
+      .then((res) => setOrdinancesData(res))
+      .finally(() => setIsOrdinLoading(false));
+  };
 
   useEffect(() => {
     const trimmed = query.trim();
@@ -700,6 +744,139 @@ export const LawThreeTierView: React.FC<LawThreeTierViewProps> = ({
           })}
         </div>
       )}
+
+      {/* 17개 시도교육청 자치법규 (조례·규칙·훈령) 수집 현황 및 검색 */}
+      <section className="rounded-2xl border border-amber-200 bg-white p-4 sm:p-5 shadow-sm space-y-4">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-bold text-amber-900">
+              <span>시도교육청 자치법규 (elis.go.kr 연계)</span>
+            </div>
+            <h3 className="mt-1.5 text-sm sm:text-base font-bold text-slate-900">
+              17개 시·도교육청 조례 · 교육규칙 · 훈령 · 예규
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500">
+              자치법규정보시스템 교육자치법규 목록과 국가법령정보센터 원문을 교육청별로 조회합니다
+              {ordinancesData ? ` · 현재 조건 ${ordinancesData.totalCount}건` : ''}.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <select
+              value={ordinAgencyId}
+              onChange={(e) => setOrdinAgencyId(e.target.value)}
+              aria-label="자치법규 시도교육청 필터"
+              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700"
+            >
+              <option value="all">전체 시·도교육청</option>
+              {AGENCIES.filter((ag) => ag.id !== 'moe').map((ag) => (
+                <option key={ag.id} value={ag.id}>
+                  {ag.shortName}
+                  {ordinancesData?.agencyCounts[ag.id] !== undefined
+                    ? ` (${ordinancesData.agencyCounts[ag.id]})`
+                    : ''}
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={handleRefreshOrdinances}
+              disabled={isOrdinLoading || !guidelineService.isApiConfigured}
+              title="elis.go.kr에서 최신 교육자치법규 목록을 가져옵니다"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isOrdinLoading ? 'animate-spin' : ''}`} />
+              <span>최신 자치법규 동기화</span>
+            </button>
+
+            {ordinancesData && ordinancesData.items.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  triggerBrowserDownload(
+                    formatOrdinancesCsv(ordinancesData.items),
+                    `시도교육청_자치법규_${ordinancesData.items.length}건.csv`,
+                    'text/csv;charset=utf-8;'
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" />
+                <span>자치법규 CSV</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(['all', '조례', '규칙', '훈령', '예규'] as const).map((k) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => setOrdinKind(k)}
+              className={`rounded-full border px-3 py-1 text-xs font-semibold transition-colors ${
+                ordinKind === k
+                  ? 'border-[#1B365D] bg-[#1B365D] text-white'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-amber-300 hover:bg-amber-50'
+              }`}
+            >
+              {k === 'all' ? '전체 구분' : k}
+            </button>
+          ))}
+        </div>
+
+        {isOrdinLoading && !ordinancesData ? (
+          <div className="py-6 text-center text-xs text-slate-500">
+            시도교육청 자치법규를 불러오는 중...
+          </div>
+        ) : !ordinancesData || ordinancesData.items.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-6 text-center text-xs text-slate-500">
+            선택한 조건에 해당하는 교육자치법규가 없습니다.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:grid-cols-3">
+            {ordinancesData.items.slice(0, 24).map((ord) => {
+              const ag = getAgencyById(ord.agencyId);
+              return (
+                <div
+                  key={ord.id}
+                  className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/50 p-3 text-xs hover:border-amber-300 hover:bg-white transition-colors"
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="rounded bg-[#1B365D] px-2 py-0.5 text-[10px] font-bold text-white">
+                        {ag.shortName}
+                      </span>
+                      <span className="rounded bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
+                        {ord.ordinanceKind} · {ord.revisionType}
+                      </span>
+                    </div>
+                    <h4 className="mt-2 font-bold text-slate-900 leading-snug line-clamp-2">
+                      <HighlightText text={ord.title} query={query} />
+                    </h4>
+                  </div>
+
+                  <div className="mt-2.5 pt-2 border-t border-slate-200/70 flex items-center justify-between text-[11px]">
+                    <span className="text-slate-500">
+                      {ord.promulgationDate ? `공포 ${ord.promulgationDate}` : ord.agencyName}
+                    </span>
+                    <a
+                      href={ord.lawGoKrUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-0.5 font-semibold text-blue-700 hover:underline shrink-0"
+                    >
+                      <span>law.go.kr 원문</span>
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
     </div>
   );
 };
