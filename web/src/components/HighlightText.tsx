@@ -1,5 +1,5 @@
 import React from 'react';
-import { escapeRegExp, tokenizeQuery } from '../utils/search';
+import { escapeRegExp, expandTokenAliases, tokenizeQuery } from '../utils/search';
 
 interface HighlightTextProps {
   text: string;
@@ -12,10 +12,18 @@ export const HighlightText: React.FC<HighlightTextProps> = ({
   query,
   className,
 }) => {
-  const tokens = tokenizeQuery(query);
-  if (tokens.length === 0 || !text) {
+  const baseTokens = tokenizeQuery(query);
+  if (baseTokens.length === 0 || !text) {
     return <span className={className}>{text}</span>;
   }
+
+  const tokens = Array.from(
+    new Set(
+      baseTokens
+        .flatMap((token) => expandTokenAliases(token))
+        .filter((term) => term.length >= 2)
+    )
+  );
 
   const pattern = tokens
     .slice()

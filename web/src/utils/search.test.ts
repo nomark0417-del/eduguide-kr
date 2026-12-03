@@ -5,11 +5,14 @@ import {
   buildBundleHtml,
   buildComparisonRows,
   escapeRegExp,
+  expandTokenAliases,
   filterAndRankGuidelines,
+  filterAndRankGuidelinesWithMeta,
   findBestSnippet,
   formatComparisonCsv,
   formatDocumentsCsv,
   generateRagAnswer,
+  normalizeKoreanSearchText,
   summarizeAgenciesForSearch,
   tokenizeQuery,
 } from './search';
@@ -154,5 +157,93 @@ describe('search utilities', () => {
     expect(seoulItem?.topDoc?.id).toBe('seoul-budget-2026');
     expect(busanItem?.count).toBe(0);
     expect(busanItem?.topDoc).toBeNull();
+  });
+
+  it('normalizes Korean spacing and expands domain synonyms while prioritizing verbatim matches', () => {
+    expect(normalizeKoreanSearchText('학교 회계 · 예산')).toBe('학교회계예산');
+    expect(expandTokenAliases('학폭')).toContain('학교폭력');
+    expect(expandTokenAliases('방과후')).toContain('늘봄학교');
+
+    const spacedDoc = {
+      ...MOCK_GUIDELINES[0],
+      id: 'synthetic-spaced-neulbom',
+      title: '2026학년도 초등 늘봄 학교 운영 안내',
+      summary: '초등 방과후 돌봄 프로그램 안내',
+      tags: ['초등'],
+      sections: [
+        {
+          id: 'syn-s1',
+          clauseNumber: '제1조',
+          title: '운영 기준',
+          page: 1,
+          content: '초등 늘봄 학교 참여 신청 절차를 안내한다.',
+        },
+      ],
+    };
+    const spacedHit = filterAndRankGuidelines([spacedDoc], {
+      ...BASE_FILTERS,
+      query: '늘봄학교',
+    });
+    expect(spacedHit.map((d) => d.id)).toEqual(['synthetic-spaced-neulbom']);
+
+    const aliasViolence = filterAndRankGuidelines(MOCK_GUIDELINES, {
+      ...BASE_FILTERS,
+      query: '학폭',
+    });
+    expect(aliasViolence.some((d) => d.id === 'daegu-schoolviolence-2026')).toBe(true);
+
+    const aliasCommittee = filterAndRankGuidelines(MOCK_GUIDELINES, {
+      ...BASE_FILTERS,
+      query: '학운위',
+    });
+    expect(aliasCommittee.some((d) => d.id === 'gyeonggi-committee-2026')).toBe(true);
+
+    const synonymOnlyViolenceDoc = {
+      ...MOCK_GUIDELINES[0],
+      id: 'synthetic-hakpok-only',
+      title: '2026학년도 학폭 예방 안내',
+      summary: '학폭 관련 예방 매뉴얼',
+      tags: ['학폭'],
+      sections: [
+        {
+          id: 'syn-v1',
+          clauseNumber: '제1조',
+          title: '학폭 예방',
+          page: 1,
+          content: '학폭 예방 교육 계획을 안내한다.',
+        },
+      ],
+    };
+    const verbatimDoc = MOCK_GUIDELINES.find((d) => d.id === 'daegu-schoolviolence-2026')!;
+    const rankedViolence = filterAndRankGuidelines(
+      [synonymOnlyViolenceDoc, verbatimDoc],
+      {
+        ...BASE_FILTERS,
+        query: '학교폭력',
+        sortBy: 'relevance',
+      }
+    );
+    expect(rankedViolence[0].id).toBe('daegu-schoolviolence-2026');
+    const violenceSnippet = findBestSnippet(verbatimDoc, '학폭');
+    expect(violenceSnippet?.text).toContain('학교폭력');
+  });
+
+  it('falls back safely on partial multi-token queries without dumping agency-name-only false positives', () => {
+    const agencyOnly = filterAndRankGuidelinesWithMeta(MOCK_GUIDELINES, {
+      ...BASE_FILTERS,
+      query: '서울 존재하지않는키워드',
+    });
+    expect(agencyOnly.documents).toEqual([]);
+    expect(agencyOnly.usedPartialFallback).toBe(false);
+
+    const partialContent = filterAndRankGuidelinesWithMeta(MOCK_GUIDELINES, {
+      ...BASE_FILTERS,
+      query: '대구 학폭 없는단어1 없는단어2 없는단어3',
+      sortBy: 'relevance',
+    });
+    expect(partialContent.usedPartialFallback).toBe(true);
+    expect(partialContent.documents.map((d) => d.id)).toContain(
+      'daegu-schoolviolence-2026'
+    );
   });
 });

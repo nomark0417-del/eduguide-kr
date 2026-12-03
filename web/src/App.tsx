@@ -42,6 +42,7 @@ import type {
 import {
   buildSignedTxtContent,
   filterAndRankGuidelines,
+  filterAndRankGuidelinesWithMeta,
   generateRagAnswer,
   summarizeAgenciesForSearch,
   triggerBrowserDownload,
@@ -397,6 +398,11 @@ export function App() {
       ),
     [agencyOverview]
   );
+
+  const usedPartialFallback = useMemo(() => {
+    if (!filters.query.trim() || filteredDocs.length === 0) return false;
+    return filterAndRankGuidelinesWithMeta(allDocs, filters).usedPartialFallback;
+  }, [allDocs, filters, filteredDocs.length]);
 
   const handleToggleAgencyFilter = useCallback((agencyId: string) => {
     setFilters((prev) => ({
@@ -847,9 +853,14 @@ export function App() {
                     {filteredDocs.length}
                   </span>
                   건
-                {filters.activeOnly && (
+                  {filters.activeOnly && (
                     <span className="ml-2 text-xs font-normal text-slate-500">
                       (폐지·구버전 자동 제외됨)
+                    </span>
+                  )}
+                  {usedPartialFallback && (
+                    <span className="ml-2 inline-flex items-center rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-800">
+                      일부 키워드 일치 결과 포함
                     </span>
                   )}
                   {isSearching && (

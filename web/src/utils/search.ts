@@ -30,6 +30,43 @@ const STOP_WORDS = new Set([
   '경우',
 ]);
 
+export function normalizeKoreanSearchText(input: string): string {
+  return input.toLowerCase().replace(/[·ㆍ•・\s]+/g, '');
+}
+
+const KOREAN_DOMAIN_ALIAS_GROUPS: ReadonlyArray<readonly string[]> = [
+  ['학폭', '학교폭력'],
+  ['방과후', '늘봄', '늘봄학교', '돌봄', '초등돌봄'],
+  ['교습비', '수강료', '교습료'],
+  ['이월금', '이월액', '명시이월', '사고이월'],
+  ['생기부', '학교생활기록부'],
+  ['학운위', '학교운영위원회'],
+  ['체험학습', '현장체험학습', '수학여행'],
+  ['계약제교원', '기간제교원', '기간제교사'],
+  ['초등', '초등학교'],
+  ['중등', '중고등학교'],
+];
+
+export function expandTokenAliases(token: string): string[] {
+  const lower = token.trim().toLowerCase();
+  if (!lower) return [];
+  const norm = normalizeKoreanSearchText(lower);
+  const variants: string[] = [lower];
+  if (norm && norm !== lower) {
+    variants.push(norm);
+  }
+  for (const group of KOREAN_DOMAIN_ALIAS_GROUPS) {
+    if (group.some((item) => item === lower || item === norm)) {
+      for (const item of group) {
+        if (!variants.includes(item)) {
+          variants.push(item);
+        }
+      }
+    }
+  }
+  return variants;
+}
+
 export function escapeRegExp(input: string): string {
   return input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -119,53 +156,133 @@ function getDocumentSearchCorpus(doc: GuidelineDocument): {
   };
 }
 
+function matchFieldVariant(
+  rawField: string,
+  normField: string,
+  tokenLower: string,
+  tokenNorm: string,
+  aliases: string[]
+): 'verbatim' | 'normalized' | 'alias' | null {
+  if (rawField.includes(tokenLower)) {
+    return 'verbatim';
+  }
+  if (tokenNorm.length >= 2 && normField.includes(tokenNorm)) {
+    return 'normalized';
+  }
+  for (const alias of aliases) {
+    if (alias === tokenLower || alias === tokenNorm) continue;
+    const normAlias = normalizeKoreanSearchText(alias);
+    if (
+      rawField.includes(alias) ||
+      (normAlias.length >= 2 && normField.includes(normAlias))
+    ) {
+      return 'alias';
+    }
+  }
+  return null;
+}
+
+const AGENCY_SEARCH_TOKEN_SET: Set<string> = new Set(
+  AGENCIES.flatMap((agency) => [
+    agency.name.toLowerCase(),
+    normalizeKoreanSearchText(agency.name),
+    agency.shortName.toLowerCase(),
+    normalizeKoreanSearchText(agency.shortName),
+    agency.shortName.replace('교육청', '').toLowerCase(),
+    agency.region.toLowerCase(),
+    normalizeKoreanSearchText(agency.region),
+  ]).filter(Boolean)
+);
+
+function isAgencyIdentifierToken(tokenLower: string, tokenNorm: string): boolean {
+  return (
+    AGENCY_SEARCH_TOKEN_SET.has(tokenLower) ||
+    (tokenNorm.length > 0 && AGENCY_SEARCH_TOKEN_SET.has(tokenNorm))
+  );
+}
+
 export function scoreDocumentMatch(doc: GuidelineDocument, tokens: string[]): {
   matchedTokens: number;
+  directHits: number;
+  hasContentHit: boolean;
+  hasNonAgencyTokenHit: boolean;
   score: number;
 } {
   if (tokens.length === 0) {
-    return { matchedTokens: 0, score: 0 };
+    return {
+      matchedTokens: 0,
+      directHits: 0,
+      hasContentHit: false,
+      hasNonAgencyTokenHit: false,
+      score: 0,
+    };
   }
 
   const corpus = getDocumentSearchCorpus(doc);
+  const normCorpus = {
+    title: normalizeKoreanSearchText(corpus.title),
+    agencyText: normalizeKoreanSearchText(corpus.agencyText),
+    tags: normalizeKoreanSearchText(corpus.tags),
+    summary: normalizeKoreanSearchText(corpus.summary),
+    sectionTitles: normalizeKoreanSearchText(corpus.sectionTitles),
+    metricsText: normalizeKoreanSearchText(corpus.metricsText),
+    sectionBodies: normalizeKoreanSearchText(corpus.sectionBodies),
+  };
+
   let matchedTokens = 0;
+  let directHits = 0;
+  let hasContentHit = false;
+  let hasNonAgencyTokenHit = false;
   let score = 0;
 
-  for (const rawToken of tokens) {
-    const token = rawToken.toLowerCase();
-    let hit = false;
+  const weightedFields: Array<{
+    key: keyof typeof corpus;
+    weight: number;
+    isContent: boolean;
+  }> = [
+    { key: 'title', weight: 12, isContent: true },
+    { key: 'agencyText', weight: 10, isContent: false },
+    { key: 'tags', weight: 7, isContent: true },
+    { key: 'summary', weight: 5, isContent: true },
+    { key: 'sectionTitles', weight: 5, isContent: true },
+    { key: 'metricsText', weight: 4, isContent: true },
+    { key: 'sectionBodies', weight: 3, isContent: true },
+  ];
 
-    if (corpus.title.includes(token)) {
-      score += 12;
+  for (const rawToken of tokens) {
+    const tokenLower = rawToken.toLowerCase();
+    const tokenNorm = normalizeKoreanSearchText(tokenLower);
+    const aliases = expandTokenAliases(tokenLower);
+    const isAgencyTok = isAgencyIdentifierToken(tokenLower, tokenNorm);
+    let hit = false;
+    let tokenDirect = false;
+
+    for (const { key, weight, isContent } of weightedFields) {
+      const kind = matchFieldVariant(
+        corpus[key],
+        normCorpus[key],
+        tokenLower,
+        tokenNorm,
+        aliases
+      );
+      if (!kind) continue;
       hit = true;
-    }
-    if (corpus.agencyText.includes(token)) {
-      score += 10;
-      hit = true;
-    }
-    if (corpus.tags.includes(token)) {
-      score += 7;
-      hit = true;
-    }
-    if (corpus.summary.includes(token)) {
-      score += 5;
-      hit = true;
-    }
-    if (corpus.sectionTitles.includes(token)) {
-      score += 5;
-      hit = true;
-    }
-    if (corpus.metricsText.includes(token)) {
-      score += 4;
-      hit = true;
-    }
-    if (corpus.sectionBodies.includes(token)) {
-      score += 3;
-      hit = true;
+      if (isContent) hasContentHit = true;
+      if (kind === 'verbatim') {
+        tokenDirect = true;
+        score += weight + 2;
+      } else if (kind === 'normalized') {
+        tokenDirect = true;
+        score += weight;
+      } else {
+        score += Math.max(2, Math.round(weight * 0.6));
+      }
     }
 
     if (hit) {
       matchedTokens += 1;
+      if (tokenDirect) directHits += 1;
+      if (!isAgencyTok) hasNonAgencyTokenHit = true;
     }
   }
 
@@ -173,13 +290,18 @@ export function scoreDocumentMatch(doc: GuidelineDocument, tokens: string[]): {
     score += 1;
   }
 
-  return { matchedTokens, score };
+  return { matchedTokens, directHits, hasContentHit, hasNonAgencyTokenHit, score };
 }
 
-export function filterAndRankGuidelines(
+export interface SearchFilterResult {
+  documents: GuidelineDocument[];
+  usedPartialFallback: boolean;
+}
+
+export function filterAndRankGuidelinesWithMeta(
   docs: GuidelineDocument[],
   filters: SearchFilters
-): GuidelineDocument[] {
+): SearchFilterResult {
   const tokens = tokenizeQuery(filters.query);
 
   const filtered = docs.filter((doc) => {
@@ -208,7 +330,7 @@ export function filterAndRankGuidelines(
   });
 
   if (tokens.length === 0) {
-    return [...filtered].sort((a, b) => {
+    const sorted = [...filtered].sort((a, b) => {
       if (filters.sortBy === 'agency') {
         return getAgencyById(a.agencyId).name.localeCompare(
           getAgencyById(b.agencyId).name,
@@ -218,6 +340,7 @@ export function filterAndRankGuidelines(
       if (b.year !== a.year) return b.year - a.year;
       return b.effectiveDate.localeCompare(a.effectiveDate);
     });
+    return { documents: sorted, usedPartialFallback: false };
   }
 
   const minRequired =
@@ -225,17 +348,32 @@ export function filterAndRankGuidelines(
       ? tokens.length
       : Math.max(2, Math.ceil(tokens.length * 0.55));
 
-  const scored = filtered
-    .map((doc) => ({
-      doc,
-      ...scoreDocumentMatch(doc, tokens),
-    }))
-    .filter((entry) => entry.matchedTokens >= minRequired);
+  const allScored = filtered.map((doc) => ({
+    doc,
+    ...scoreDocumentMatch(doc, tokens),
+  }));
 
-  return scored
+  const hasAnyNonAgencyQueryToken = tokens.some(
+    (tok) => !isAgencyIdentifierToken(tok.toLowerCase(), normalizeKoreanSearchText(tok))
+  );
+
+  const primary = allScored.filter((entry) => entry.matchedTokens >= minRequired);
+  const fallbackCandidates =
+    primary.length === 0 && tokens.length >= 2
+      ? allScored.filter(
+          (entry) =>
+            entry.matchedTokens >= 1 &&
+            (hasAnyNonAgencyQueryToken ? entry.hasNonAgencyTokenHit : true)
+        )
+      : [];
+  const usedPartialFallback = fallbackCandidates.length > 0;
+  const selected = primary.length > 0 ? primary : fallbackCandidates;
+
+  const sorted = selected
     .sort((a, b) => {
       if (filters.sortBy === 'latest') {
         if (b.matchedTokens !== a.matchedTokens) return b.matchedTokens - a.matchedTokens;
+        if (b.directHits !== a.directHits) return b.directHits - a.directHits;
         if (b.doc.year !== a.doc.year) return b.doc.year - a.doc.year;
         return b.score - a.score;
       }
@@ -248,10 +386,20 @@ export function filterAndRankGuidelines(
         return b.score - a.score;
       }
       if (b.matchedTokens !== a.matchedTokens) return b.matchedTokens - a.matchedTokens;
+      if (b.directHits !== a.directHits) return b.directHits - a.directHits;
       if (b.score !== a.score) return b.score - a.score;
       return b.doc.year - a.doc.year;
     })
     .map((entry) => entry.doc);
+
+  return { documents: sorted, usedPartialFallback };
+}
+
+export function filterAndRankGuidelines(
+  docs: GuidelineDocument[],
+  filters: SearchFilters
+): GuidelineDocument[] {
+  return filterAndRankGuidelinesWithMeta(docs, filters).documents;
 }
 
 export interface AgencySearchSummary {
@@ -338,10 +486,22 @@ export function findBestSnippet(
       : '';
     const fullText = `${section.content}${tableStr}`;
     const lower = fullText.toLowerCase();
+    const normLower = normalizeKoreanSearchText(lower);
 
     let hits = 0;
     for (const token of tokens) {
-      if (lower.includes(token.toLowerCase())) hits += 1;
+      const aliases = expandTokenAliases(token);
+      if (
+        aliases.some((alias) => {
+          const normAlias = normalizeKoreanSearchText(alias);
+          return (
+            lower.includes(alias.toLowerCase()) ||
+            (normAlias.length >= 2 && normLower.includes(normAlias))
+          );
+        })
+      ) {
+        hits += 1;
+      }
     }
 
     if (hits > bestHits) {
@@ -355,8 +515,9 @@ export function findBestSnippet(
   if (tokens.length > 0 && bestText.length > 170) {
     const lower = bestText.toLowerCase();
     let firstIdx = -1;
-    for (const token of tokens) {
-      const idx = lower.indexOf(token.toLowerCase());
+    const candidateTerms = tokens.flatMap((t) => expandTokenAliases(t));
+    for (const term of candidateTerms) {
+      const idx = lower.indexOf(term.toLowerCase());
       if (idx !== -1 && (firstIdx === -1 || idx < firstIdx)) {
         firstIdx = idx;
       }
