@@ -1,7 +1,9 @@
-import { getAgencyById, SOURCE_CHANNEL_LABELS } from '../data/agencies';
+import { AGENCIES, getAgencyById, SOURCE_CHANNEL_LABELS } from '../data/agencies';
 import { COMPARISON_METRIC_LABELS } from '../data/mockGuidelines';
 import { MOCK_LAW_BUNDLES } from '../data/mockLaws';
 import type {
+  Agency,
+  FileFormat,
   GuidelineDocument,
   RagAnswer,
   RagCitation,
@@ -250,6 +252,65 @@ export function filterAndRankGuidelines(
       return b.doc.year - a.doc.year;
     })
     .map((entry) => entry.doc);
+}
+
+export interface AgencySearchSummary {
+  agency: Agency;
+  count: number;
+  topDoc: GuidelineDocument | null;
+  formats: FileFormat[];
+}
+
+export interface AgencyOverviewResult {
+  totalMatchedDocs: number;
+  coveredAgencyCount: number;
+  items: AgencySearchSummary[];
+}
+
+export function summarizeAgenciesForSearch(
+  docs: GuidelineDocument[],
+  filters: SearchFilters
+): AgencyOverviewResult {
+  const matched = filterAndRankGuidelines(docs, {
+    ...filters,
+    agencyIds: [],
+  });
+
+  const grouped = new Map<
+    string,
+    { count: number; topDoc: GuidelineDocument | null; formats: Set<FileFormat> }
+  >();
+
+  for (const doc of matched) {
+    const existing = grouped.get(doc.agencyId);
+    if (!existing) {
+      grouped.set(doc.agencyId, {
+        count: 1,
+        topDoc: doc,
+        formats: new Set<FileFormat>([doc.fileFormat]),
+      });
+    } else {
+      existing.count += 1;
+      existing.formats.add(doc.fileFormat);
+    }
+  }
+
+  const items: AgencySearchSummary[] = AGENCIES.map((agency) => {
+    const entry = grouped.get(agency.id);
+    return {
+      agency,
+      count: entry?.count ?? 0,
+      topDoc: entry?.topDoc ?? null,
+      formats: entry ? Array.from(entry.formats) : [],
+    };
+  });
+
+  const coveredAgencyCount = items.filter((item) => item.count > 0).length;
+  return {
+    totalMatchedDocs: matched.length,
+    coveredAgencyCount,
+    items,
+  };
 }
 
 export interface SnippetMatch {

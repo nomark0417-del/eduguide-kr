@@ -10,6 +10,7 @@ import {
   formatComparisonCsv,
   formatDocumentsCsv,
   generateRagAnswer,
+  summarizeAgenciesForSearch,
   tokenizeQuery,
 } from './search';
 
@@ -128,5 +129,30 @@ describe('search utilities', () => {
     expect(html).toContain('<!doctype html>');
     expect(html).toContain(docs[0].title);
     expect(html).toContain(docs[1].title);
+  });
+
+  it('summarizes matches across all 18 agencies ignoring agencyIds filter', () => {
+    const overview = summarizeAgenciesForSearch(MOCK_GUIDELINES, {
+      ...BASE_FILTERS,
+      query: '이월금',
+      agencyIds: ['seoul'],
+      activeOnly: true,
+    });
+
+    expect(overview.items).toHaveLength(18);
+    expect(overview.coveredAgencyCount).toBe(3);
+    expect(overview.totalMatchedDocs).toBe(3);
+
+    const moeItem = overview.items.find((item) => item.agency.id === 'moe');
+    const seoulItem = overview.items.find((item) => item.agency.id === 'seoul');
+    const busanItem = overview.items.find((item) => item.agency.id === 'busan');
+
+    expect(moeItem?.count).toBe(1);
+    expect(moeItem?.topDoc?.id).toBe('moe-budget-2026');
+    expect(moeItem?.formats).toEqual(['hwpx']);
+    expect(seoulItem?.count).toBe(1);
+    expect(seoulItem?.topDoc?.id).toBe('seoul-budget-2026');
+    expect(busanItem?.count).toBe(0);
+    expect(busanItem?.topDoc).toBeNull();
   });
 });

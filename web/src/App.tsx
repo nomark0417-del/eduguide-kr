@@ -7,6 +7,7 @@ import {
   SearchX,
   X,
 } from 'lucide-react';
+import { AgencyOverviewMatrix } from './components/AgencyOverviewMatrix';
 import { CollectedFilesView } from './components/CollectedFilesView';
 import { CompareTray } from './components/CompareTray';
 import { CompareView } from './components/CompareView';
@@ -42,6 +43,7 @@ import {
   buildSignedTxtContent,
   filterAndRankGuidelines,
   generateRagAnswer,
+  summarizeAgenciesForSearch,
   triggerBrowserDownload,
 } from './utils/search';
 
@@ -382,6 +384,28 @@ export function App() {
     filters.formats.length +
     filters.sourceChannels.length +
     (filters.activeOnly ? 0 : 1);
+
+  const agencyOverview = useMemo(
+    () => summarizeAgenciesForSearch(allDocs, filters),
+    [allDocs, filters]
+  );
+
+  const agencyMatchCounts = useMemo(
+    () =>
+      Object.fromEntries(
+        agencyOverview.items.map((item) => [item.agency.id, item.count])
+      ),
+    [agencyOverview]
+  );
+
+  const handleToggleAgencyFilter = useCallback((agencyId: string) => {
+    setFilters((prev) => ({
+      ...prev,
+      agencyIds: prev.agencyIds.includes(agencyId)
+        ? prev.agencyIds.filter((id) => id !== agencyId)
+        : [...prev.agencyIds, agencyId],
+    }));
+  }, []);
 
   const handleToggleCompare = (docId: string) => {
     setCompareIds((prev) => {
@@ -764,6 +788,7 @@ export function App() {
             <FilterSidebar
               filters={filters}
               allDocs={allDocs}
+              agencyMatchCounts={agencyMatchCounts}
               onChange={setFilters}
               onReset={resetAllFilters}
               mobileOpen={mobileFiltersOpen}
@@ -895,6 +920,17 @@ export function App() {
                   </div>
                 )}
               </div>
+
+              <AgencyOverviewMatrix
+                overview={agencyOverview}
+                query={filters.query}
+                selectedAgencyIds={filters.agencyIds}
+                onToggleAgency={handleToggleAgencyFilter}
+                onClearAgencies={() =>
+                  setFilters((prev) => ({ ...prev, agencyIds: [] }))
+                }
+                onOpenPreview={(docId) => handleOpenPreview(docId)}
+              />
 
               <PortalDirectoryCard
                 totalIndexedCount={allDocs.length}
