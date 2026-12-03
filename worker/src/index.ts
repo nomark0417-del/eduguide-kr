@@ -481,7 +481,8 @@ async function handleApiRequest(
       return jsonResponse({ detail: '허용되지 않은 요청 출처(Origin)입니다.' }, 403);
     }
 
-    const body = (await request.json().catch(() => ({}))) as {
+    const parsedJson = await request.json().catch(() => null);
+    const body = (parsedJson && typeof parsedJson === 'object' ? parsedJson : {}) as {
       agencyIds?: unknown;
       maxDocsPerAgency?: unknown;
       maxPages?: unknown;
@@ -505,9 +506,9 @@ async function handleApiRequest(
     ).slice(0, REALTIME_MAX_AGENCIES);
     const maxDocsPerAgency = Math.min(
       4,
-      Math.max(1, Number(body.maxDocsPerAgency) || 3)
+      Math.max(1, Math.floor(Number(body.maxDocsPerAgency) || 3))
     );
-    const maxPages = Math.min(2, Math.max(1, Number(body.maxPages) || 2));
+    const maxPages = Math.min(2, Math.max(1, Math.floor(Number(body.maxPages) || 2)));
     const query =
       typeof body.query === 'string' && body.query.trim()
         ? body.query.trim().slice(0, 80)

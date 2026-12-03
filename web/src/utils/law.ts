@@ -7,7 +7,7 @@ import type {
   LegalBasisCitation,
   ThreeTierRow,
 } from '../types/guideline';
-import { normalizeKoreanSearchText, tokenizeQuery } from './search';
+import { normalizeKoreanSearchText, tokenizeQuery } from './koreanText';
 export { normalizeKoreanSearchText };
 
 export interface LawRowMatch {

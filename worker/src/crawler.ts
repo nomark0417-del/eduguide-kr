@@ -9,7 +9,11 @@ import type {
   GuidelineDocument,
   SourceChannel,
 } from '../../web/src/types/guideline';
-import { tokenizeQuery } from '../../web/src/utils/search';
+import {
+  expandTokenAliases,
+  normalizeKoreanSearchText,
+  tokenizeQuery,
+} from '../../web/src/utils/search';
 import { AGENCIES_WITH_BOARDS } from './data/agencyBoards';
 import {
   applyLifecycleSuperseding,
@@ -1191,16 +1195,30 @@ export function buildPaginatedBoardUrl(boardUrl: string, page: number): string {
 function scorePostTitleForQuery(title: string, queryTokens: string[]): number {
   if (queryTokens.length === 0 || !title) return 0;
   const lower = title.toLowerCase();
-  const compact = lower.replace(/[·ㆍ•・\s]+/g, '');
-  let hits = 0;
+  const compact = normalizeKoreanSearchText(lower);
+  let score = 0;
   for (const tok of queryTokens) {
     const t = tok.toLowerCase();
-    const compactTok = t.replace(/[·ㆍ•・\s]+/g, '');
+    const compactTok = normalizeKoreanSearchText(t);
     if (lower.includes(t) || (compactTok.length > 0 && compact.includes(compactTok))) {
-      hits += 1;
+      score += 6;
+      continue;
+    }
+    const aliases = expandTokenAliases(t);
+    if (
+      aliases.some((alias) => {
+        if (alias === t || alias === compactTok) return false;
+        const normAlias = normalizeKoreanSearchText(alias);
+        return (
+          lower.includes(alias) ||
+          (normAlias.length >= 2 && compact.includes(normAlias))
+        );
+      })
+    ) {
+      score += 3;
     }
   }
-  return hits;
+  return score;
 }
 
 export async function runCrawlPipeline(
@@ -1274,23 +1292,48 @@ export async function runCrawlPipeline(
 
   const discoveredItems: DiscoveredGuidelineFile[] = [];
   const MAX_OUTBOUND_FETCHES = 42;
+  const PROBE_RESERVE_PER_ITEM = 2;
   let outboundFetches = 0;
   let budgetExhausted = false;
   const earlySkippedUrls = new Set<string>();
 
-  for (const agency of targetAgencies) {
-    if (budgetExhausted) break;
+  for (let agencyIdx = 0; agencyIdx < targetAgencies.length; agencyIdx += 1) {
+    const agency = targetAgencies[agencyIdx];
     const agencyItems: DiscoveredGuidelineFile[] = [];
+    const remainingDiscoveryBudget = (extraReserveItems = 0): number =>
+      MAX_OUTBOUND_FETCHES -
+      outboundFetches -
+      (discoveredItems.length + agencyItems.length + extraReserveItems) *
+        PROBE_RESERVE_PER_ITEM;
+
+    if (remainingDiscoveryBudget() <= 0) {
+      budgetExhausted = true;
+      break;
+    }
+
     const seenUrls = new Set<string>();
     const boardQuota = Math.max(
       1,
       Math.ceil(maxDocsPerAgency / Math.max(1, agency.boardUrls.length))
     );
+    const remainingAgencies = targetAgencies.length - agencyIdx;
+    const availForAgency = remainingDiscoveryBudget();
+    const agencyStartFetches = outboundFetches;
+    const agencyDiscoveryCap =
+      remainingAgencies <= 1
+        ? availForAgency
+        : Math.max(4, Math.floor(availForAgency / remainingAgencies));
 
     for (let boardIdx = 0; boardIdx < agency.boardUrls.length; boardIdx += 1) {
       const boardUrl = agency.boardUrls[boardIdx];
-      if (outboundFetches >= MAX_OUTBOUND_FETCHES) {
-        budgetExhausted = true;
+      const agencyRemainingBudget = Math.min(
+        remainingDiscoveryBudget(),
+        agencyDiscoveryCap - (outboundFetches - agencyStartFetches)
+      );
+      if (agencyRemainingBudget <= 0) {
+        if (remainingDiscoveryBudget() <= 0) {
+          budgetExhausted = true;
+        }
         break;
       }
 
@@ -1311,17 +1354,27 @@ export async function runCrawlPipeline(
         remainingAgency,
         Math.max(boardQuota, Math.ceil(remainingAgency / remainingBoards))
       );
+      const boardStartFetches = outboundFetches;
+      const boardDiscoveryCap =
+        remainingBoards <= 1
+          ? agencyRemainingBudget
+          : Math.max(2, Math.floor(agencyRemainingBudget / remainingBoards));
       let boardCollected = 0;
       const seenPostUrls = new Set<string>();
       const boardName = `${agency.name} 공개 자료실`;
 
+      const canFetchInBoard = (reserveExtra = 0): boolean =>
+        remainingDiscoveryBudget() - reserveExtra > 0 &&
+        outboundFetches - agencyStartFetches + reserveExtra < agencyDiscoveryCap &&
+        outboundFetches - boardStartFetches + reserveExtra < boardDiscoveryCap;
+
       for (let pageNum = 1; pageNum <= maxPages; pageNum += 1) {
         if (
-          outboundFetches >= MAX_OUTBOUND_FETCHES ||
+          !canFetchInBoard() ||
           agencyItems.length >= maxDocsPerAgency ||
           boardCollected >= curBoardCap
         ) {
-          if (outboundFetches >= MAX_OUTBOUND_FETCHES) {
+          if (remainingDiscoveryBudget() <= 0) {
             budgetExhausted = true;
           }
           break;
@@ -1367,7 +1420,8 @@ export async function runCrawlPipeline(
           if (
             !seenUrls.has(directItem.fileUrl) &&
             boardCollected < curBoardCap &&
-            agencyItems.length < maxDocsPerAgency
+            agencyItems.length < maxDocsPerAgency &&
+            remainingDiscoveryBudget(1) >= 0
           ) {
             seenUrls.add(directItem.fileUrl);
             agencyItems.push(directItem);
@@ -1379,19 +1433,19 @@ export async function runCrawlPipeline(
           const rawPosts = extractPostLinksFromHtml(
             listHtml,
             pageUrl,
-            Math.max(curBoardCap * 2, 8)
+            Math.max(curBoardCap * 2, 4)
           ).filter((post) => !seenPostUrls.has(post.url));
 
+          const scoredPosts = rawPosts.map((post) => ({
+            post,
+            titleScore: scorePostTitleForQuery(post.title, queryTokens),
+          }));
           const orderedPosts =
             queryTokens.length > 0
-              ? [...rawPosts].sort(
-                  (a, b) =>
-                    scorePostTitleForQuery(b.title, queryTokens) -
-                    scorePostTitleForQuery(a.title, queryTokens)
-                )
-              : rawPosts;
+              ? [...scoredPosts].sort((a, b) => b.titleScore - a.titleScore)
+              : scoredPosts;
 
-          for (const post of orderedPosts) {
+          for (const { post, titleScore } of orderedPosts) {
             seenPostUrls.add(post.url);
             foundOnPage = true;
             if (
@@ -1400,8 +1454,14 @@ export async function runCrawlPipeline(
             ) {
               break;
             }
-            if (outboundFetches >= MAX_OUTBOUND_FETCHES) {
-              budgetExhausted = true;
+            const reserveNextPage =
+              queryTokens.length > 0 && pageNum < maxPages && titleScore === 0
+                ? 1
+                : 0;
+            if (!canFetchInBoard(reserveNextPage)) {
+              if (remainingDiscoveryBudget() <= 0) {
+                budgetExhausted = true;
+              }
               break;
             }
             try {
@@ -1415,7 +1475,7 @@ export async function runCrawlPipeline(
                   detailResp.status === 502 ||
                   detailResp.status === 503 ||
                   detailResp.status === 504) &&
-                outboundFetches < MAX_OUTBOUND_FETCHES
+                canFetchInBoard()
               ) {
                 outboundFetches += 1;
                 detailResp = await fetchWithTimeout(post.url, {
@@ -1449,7 +1509,8 @@ export async function runCrawlPipeline(
                 if (
                   !seenUrls.has(att.fileUrl) &&
                   boardCollected < curBoardCap &&
-                  agencyItems.length < maxDocsPerAgency
+                  agencyItems.length < maxDocsPerAgency &&
+                  remainingDiscoveryBudget(1) >= 0
                 ) {
                   seenUrls.add(att.fileUrl);
                   agencyItems.push(postExcerpt ? { ...att, postExcerpt } : att);

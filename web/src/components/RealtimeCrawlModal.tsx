@@ -140,7 +140,7 @@ export const RealtimeCrawlModal: React.FC<RealtimeCrawlModalProps> = ({
                 className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
               />
               <span>
-                현재 검색어 <strong>&ldquo;{trimmedQuery}&rdquo;</strong> 관련 게시물 우선 탐색 (최대 2페이지)
+                현재 검색어 <strong>&ldquo;{trimmedQuery}&rdquo;</strong> 관련 게시물 우선 순위로 수집
               </span>
             </label>
           )}

@@ -692,8 +692,24 @@ describe('Worker HTTP routes with memory D1', () => {
       );
       expect(crossOrigin.status).toBe(403);
 
+      const nullResp = await worker.fetch(
+        new Request('https://worker.test/api/crawl/realtime', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: 'https://worker.test',
+          },
+          body: 'null',
+        }),
+        makeTestEnv(),
+        dummyCtx
+      );
+      expect(nullResp.status).toBe(200);
+      const nullJson = (await nullResp.json()) as { agenciesProcessed: number };
+      expect(nullJson.agenciesProcessed).toBe(3);
+
       const first = await callRealtime(
-        { agencyIds: ['moe'], maxDocsPerAgency: 99 },
+        { agencyIds: ['moe'], maxDocsPerAgency: 99, maxPages: 2.7, query: ' 늘봄학교 ' },
         'https://worker.test'
       );
       expect(first.status).toBe(200);
@@ -1328,7 +1344,7 @@ describe('Worker HTTP routes with memory D1', () => {
     ).toContain('pageIndex=2');
   });
 
-  it('fetches page 2 when page 1 is already indexed and prioritizes query-matched posts', async () => {
+  it('prioritizes query-matched and alias-matched posts across page 2 without starving multi-agency batches', async () => {
     const env = makeTestEnv();
     const originalFetch = globalThis.fetch;
 
@@ -1386,6 +1402,96 @@ describe('Worker HTTP routes with memory D1', () => {
 
       expect(result.documentsIngested).toBe(1);
       expect(result.ingestedDocs?.[0].title).toContain('늘봄학교');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // Alias-aware post title scoring + 3-agency batch starvation + probing reserve guard
+    const envMulti = makeTestEnv();
+    const visitedUrls: string[] = [];
+    let detailFetchOrder: string[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      visitedUrls.push(urlStr);
+      if (urlStr.includes('moe.go.kr/boardCnts')) {
+        return new Response(
+          Array.from({ length: 8 }, (_, idx) =>
+            `<a href="#none" onclick="goView('316', '90${idx}', '0');">일반 공지 ${idx}</a>`
+          ).join('\n'),
+          { status: 200, headers: { 'Content-Type': 'text/html' } }
+        );
+      }
+      if (urlStr.includes('sen.go.kr') && !urlStr.includes('BD_selectBbs.do')) {
+        return new Response(
+          `<a href="BD_selectBbs.do?q_bbsSn=1199&q_bbscttSn=701">일반 공지 A</a>
+           <a href="BD_selectBbs.do?q_bbsSn=1199&q_bbscttSn=702">2026학년도 학교폭력 사안처리 가이드</a>`,
+          { status: 200, headers: { 'Content-Type': 'text/html' } }
+        );
+      }
+      if (urlStr.includes('pen.go.kr') && !urlStr.includes('nttSn')) {
+        return new Response(
+          `<a href="/upload/busan_guide_2026.pdf">2026 부산 학교폭력 예방 계획.pdf</a>`,
+          { status: 200, headers: { 'Content-Type': 'text/html' } }
+        );
+      }
+      if (urlStr.includes('boardView.do') || urlStr.includes('BD_selectBbs.do')) {
+        detailFetchOrder.push(urlStr);
+        if (urlStr.includes('q_bbscttSn=702')) {
+          return new Response(
+            `<div class="board_view"><a href="/upload/seoul_violence_2026.pdf">학교폭력_사안처리_2026.pdf</a></div>`,
+            { status: 200, headers: { 'Content-Type': 'text/html' } }
+          );
+        }
+        return new Response('<div class="board_view"><p>첨부 없음</p></div>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        });
+      }
+      if (urlStr.endsWith('.pdf')) {
+        if ((init?.method ?? 'GET') === 'HEAD') {
+          return new Response(null, {
+            status: 200,
+            headers: { 'content-length': '1024' },
+          });
+        }
+        return new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]), { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const multiReq = new Request('https://worker.test/api/crawl/realtime', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://worker.test',
+        },
+        body: JSON.stringify({
+          agencyIds: ['moe', 'seoul', 'busan'],
+          maxDocsPerAgency: 3,
+          maxPages: 2,
+          query: '학폭',
+        }),
+      });
+      const multiResp = await worker.fetch(multiReq, envMulti, dummyCtx);
+      expect(multiResp.status).toBe(200);
+      const multiJson = (await multiResp.json()) as {
+        agenciesProcessed: number;
+        documentsDiscovered: number;
+        documentsIngested: number;
+        ingestedDocs: Array<{ agencyId: string; title: string }>;
+      };
+      expect(multiJson.agenciesProcessed).toBe(3);
+      // Agency 1 (moe) noise must NOT starve agency 2 (seoul) or agency 3 (busan)
+      expect(visitedUrls.some((u) => u.includes('sen.go.kr'))).toBe(true);
+      expect(visitedUrls.some((u) => u.includes('pen.go.kr'))).toBe(true);
+      // Alias '학폭' -> prioritizes q_bbscttSn=702 ('학교폭력') before 701 ('일반 공지 A')
+      const seoulDetails = detailFetchOrder.filter((u) => u.includes('q_bbscttSn='));
+      expect(seoulDetails[0]).toContain('q_bbscttSn=702');
+      // Reserved probing budget ensures every discovered item gets ingested
+      expect(multiJson.documentsDiscovered).toBeGreaterThanOrEqual(2);
+      expect(multiJson.documentsIngested).toBe(multiJson.documentsDiscovered);
     } finally {
       globalThis.fetch = originalFetch;
     }

@@ -245,5 +245,73 @@ describe('search utilities', () => {
     expect(partialContent.documents.map((d) => d.id)).toContain(
       'daegu-schoolviolence-2026'
     );
+
+    // Full administrative region prefixes & generic '교육청' must not trigger agency-only dumps
+    for (const q of [
+      '경기도 존재하지않는키워드',
+      '서울특별시 존재하지않는키워드',
+      '서울 교육청 존재하지않는키워드',
+    ]) {
+      const res = filterAndRankGuidelinesWithMeta(MOCK_GUIDELINES, {
+        ...BASE_FILTERS,
+        query: q,
+      });
+      expect(res.documents).toEqual([]);
+      expect(res.usedPartialFallback).toBe(false);
+    }
+
+    // Spaced compound queries coalesce so synonyms expand & generic '학교' doesn't dump Seoul docs
+    const spacedViolence = filterAndRankGuidelines(MOCK_GUIDELINES, {
+      ...BASE_FILTERS,
+      query: '학교 폭력',
+    });
+    expect(spacedViolence.some((d) => d.id === 'daegu-schoolviolence-2026')).toBe(true);
+    const seoulSpacedViolence = filterAndRankGuidelinesWithMeta(MOCK_GUIDELINES, {
+      ...BASE_FILTERS,
+      query: '서울 학교 폭력',
+    });
+    expect(seoulSpacedViolence.usedPartialFallback).toBe(true);
+    expect(seoulSpacedViolence.documents.some((d) => d.agencyId === 'seoul')).toBe(false);
+    expect(seoulSpacedViolence.documents.map((d) => d.id)).toContain(
+      'daegu-schoolviolence-2026'
+    );
+
+    const spacedCommittee = filterAndRankGuidelines(MOCK_GUIDELINES, {
+      ...BASE_FILTERS,
+      query: '학교 운영 위원회',
+    });
+    expect(spacedCommittee.some((d) => d.id === 'gyeonggi-committee-2026')).toBe(true);
+
+    // Consistency between summarizeAgenciesForSearch (경기 0건) and agency-filtered list
+    const seoulCarryoverOverview = summarizeAgenciesForSearch(MOCK_GUIDELINES, {
+      ...BASE_FILTERS,
+      query: '서울 이월금',
+    });
+    expect(seoulCarryoverOverview.items.find((i) => i.agency.id === 'gyeonggi')?.count).toBe(0);
+    const gyeonggiFiltered = filterAndRankGuidelinesWithMeta(MOCK_GUIDELINES, {
+      ...BASE_FILTERS,
+      query: '서울 이월금',
+      agencyIds: ['gyeonggi'],
+    });
+    expect(gyeonggiFiltered.documents).toEqual([]);
+  });
+
+  it('centers findBestSnippet even when spacing differs from query', () => {
+    const longSpacedDoc = {
+      ...MOCK_GUIDELINES[0],
+      id: 'synthetic-long-spaced-neulbom',
+      title: '2026 초등 돌봄 안내',
+      sections: [
+        {
+          id: 'syn-ls1',
+          clauseNumber: '제2조',
+          title: '운영 시간',
+          page: 2,
+          content: `${'가'.repeat(180)} 초등 늘봄 학교 오전·오후 돌봄 연계 운영 기준을 상세히 안내합니다.`,
+        },
+      ],
+    };
+    const snippet = findBestSnippet(longSpacedDoc, '늘봄학교');
+    expect(snippet?.text).toContain('늘봄 학교');
   });
 });

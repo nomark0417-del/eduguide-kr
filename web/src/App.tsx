@@ -42,7 +42,6 @@ import type {
 import {
   buildSignedTxtContent,
   filterAndRankGuidelines,
-  filterAndRankGuidelinesWithMeta,
   generateRagAnswer,
   summarizeAgenciesForSearch,
   triggerBrowserDownload,
@@ -399,10 +398,10 @@ export function App() {
     [agencyOverview]
   );
 
-  const usedPartialFallback = useMemo(() => {
-    if (!filters.query.trim() || filteredDocs.length === 0) return false;
-    return filterAndRankGuidelinesWithMeta(allDocs, filters).usedPartialFallback;
-  }, [allDocs, filters, filteredDocs.length]);
+  const usedPartialFallback =
+    filters.query.trim().length > 0 &&
+    filteredDocs.length > 0 &&
+    agencyOverview.usedPartialFallback;
 
   const handleToggleAgencyFilter = useCallback((agencyId: string) => {
     setFilters((prev) => ({
