@@ -249,8 +249,23 @@ function decodeHtmlEntities(input: string): string {
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/&nbsp;/gi, ' ');
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&middot;|&centerdot;/gi, '·')
+    .replace(/&lsquo;/gi, '‘')
+    .replace(/&rsquo;/gi, '’')
+    .replace(/&ldquo;/gi, '“')
+    .replace(/&rdquo;/gi, '”')
+    .replace(/&ndash;/gi, '–')
+    .replace(/&mdash;/gi, '—')
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = Number.parseInt(dec, 10);
+      return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    });
 }
 
 function stripTags(html: string): string {
@@ -1241,30 +1256,48 @@ export async function fetchRecentOrdinancesFromElis(options: {
   pageSize?: number;
 } = {}): Promise<EducationOrdinance[]> {
   assertPublicUrl(ELIS_EDULAW_URL);
-  const url = new URL(ELIS_EDULAW_URL);
   const agencyId = (options.agencyId ?? '').trim();
-  const orgCodes = agencyId && agencyId !== 'all' ? ELIS_AGENCY_ORG_CODES[agencyId] : undefined;
-  const orgCode = orgCodes?.[0];
-  if (orgCode) {
-    url.searchParams.set('org', orgCode);
-  }
+  const orgCodes =
+    agencyId && agencyId !== 'all' ? ELIS_AGENCY_ORG_CODES[agencyId] ?? [] : [];
+  const targets = orgCodes.length > 0 ? orgCodes : [''];
   const q = (options.query ?? '').trim();
-  if (q) {
-    url.searchParams.set('srchKwd', q);
-  }
-  url.searchParams.set('curPage', String(Math.max(1, options.page ?? 1)));
-  url.searchParams.set('pageSize', String(Math.min(100, Math.max(10, options.pageSize ?? 50))));
+  const page = String(Math.max(1, options.page ?? 1));
+  const pageSize = String(Math.min(100, Math.max(10, options.pageSize ?? 50)));
+  const agencyName = agencyId && agencyId !== 'all' ? getAgencyById(agencyId).name : '';
+  const merged: EducationOrdinance[] = [];
+  const seen = new Set<string>();
 
-  const resp = await fetchWithTimeout(url.toString(), {
-    redirect: 'follow',
-    headers: { 'User-Agent': CRAWLER_USER_AGENT },
-  });
-  if (!resp.ok) {
-    return [];
+  for (const orgCode of targets) {
+    const url = new URL(ELIS_EDULAW_URL);
+    if (orgCode) {
+      url.searchParams.set('org', orgCode);
+    }
+    if (q) {
+      url.searchParams.set('srchKwd', q);
+    }
+    url.searchParams.set('curPage', page);
+    url.searchParams.set('pageSize', pageSize);
+
+    const resp = await fetchWithTimeout(url.toString(), {
+      redirect: 'follow',
+      headers: { 'User-Agent': CRAWLER_USER_AGENT },
+    });
+    if (!resp.ok) continue;
+
+    const html = await resp.text();
+    const parsed = parseElisEduLawHtml(
+      html,
+      agencyName,
+      agencyId && agencyId !== 'all' ? agencyId : ''
+    );
+    for (const item of parsed) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      merged.push(item);
+    }
   }
-  const html = await resp.text();
-  const agencyName = agencyId ? getAgencyById(agencyId).name : '';
-  return parseElisEduLawHtml(html, agencyName, agencyId && agencyId !== 'all' ? agencyId : '');
+
+  return merged;
 }
 
 function readXmlTag(block: string, tagName: string): string {
@@ -1407,7 +1440,7 @@ export function selectBoardsForWorkerRun(
 ): Array<{ url: string; label: string }> {
   const mapped = boardUrls.map((url) => ({
     url,
-    label: boardLabels[url] ?? '공개 자료실',
+    label: boardLabels[url] ?? '',
   }));
   if (mapped.length <= maxBoards) {
     return mapped;
@@ -1444,6 +1477,12 @@ export function selectBoardsForWorkerRun(
   }
 
   return rotated.slice(0, maxBoards);
+}
+
+export function computeCronRotationSlot(nowMs: number, agencyIdx: number): number {
+  const dayBucket = Math.floor(nowMs / (24 * 60 * 60 * 1000));
+  const hourBucket = Math.floor(nowMs / (60 * 60 * 1000));
+  return dayBucket * 4 + hourBucket + agencyIdx * 2;
 }
 
 export async function runCrawlPipeline(
@@ -1540,7 +1579,7 @@ export async function runCrawlPipeline(
     const rotationSlot =
       queryTokens.length > 0
         ? 0
-        : Math.floor(Date.now() / (60 * 60 * 1000)) + agencyIdx * 2;
+        : computeCronRotationSlot(Date.now(), agencyIdx);
     const selectedBoards = selectBoardsForWorkerRun(
       agency.boardUrls,
       BOARD_LABELS,

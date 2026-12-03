@@ -126,9 +126,9 @@ def parse_elis_edulaw_html(
         law_go_kr_url = (
             f"https://www.law.go.kr/LSW/ordinInfoP.do?ordinSeq={mst_id}"
             if mst_id
-            else f"https://www.law.go.kr/자치법규/{quote(title)}"
+            else f"https://www.law.go.kr/자치법규/{quote(title, safe='')}"
         )
-        elis_url = f"{ELIS_EDULAW_URL}?srchKwd={quote(title)}"
+        elis_url = f"{ELIS_EDULAW_URL}?srchKwd={quote(title, safe='')}"
         fallback_slug = re.sub(r"[^가-힣a-zA-Z0-9]", "", title)[:16] or "item"
         ord_id = f"ordin-{agency_id}-{mst_id or fallback_slug}"
 

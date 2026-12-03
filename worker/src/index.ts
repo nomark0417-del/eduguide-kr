@@ -461,7 +461,7 @@ async function handleApiRequest(
       url.searchParams.get('refresh') === '1' ||
       url.searchParams.get('refresh') === 'true';
 
-    let sourceMode: 'd1' | 'live' | 'seed' = 'd1';
+    let liveOverride: EducationOrdinance[] | undefined;
     if (refresh) {
       try {
         const fetched = await fetchRecentOrdinancesFromElis({
@@ -470,16 +470,24 @@ async function handleApiRequest(
           pageSize: 50,
         });
         if (fetched.length > 0) {
-          await upsertOrdinances(env.DB, fetched);
-          sourceMode = 'live';
+          liveOverride = fetched;
+          try {
+            await upsertOrdinances(env.DB, fetched);
+          } catch {
+            // Serve fetched live ordinances even if D1 table isn't migrated yet
+          }
         }
       } catch {
         // Ignore network fetch failure and serve cached/seed D1 ordinances
       }
     }
 
-    const result = await queryOrdinances(env.DB, { agencyId, kind, q, limit });
-    return jsonResponse({ ...result, sourceMode });
+    const result = await queryOrdinances(
+      env.DB,
+      { agencyId, kind, q, limit },
+      liveOverride
+    );
+    return jsonResponse(result);
   }
 
   if (path === '/api/laws/search' && method === 'GET') {
@@ -833,9 +841,19 @@ async function handleApiRequest(
       }
     }
 
-    const upserted = await upsertOrdinances(env.DB, validItems);
-    const totalOrdinances = await countOrdinances(env.DB);
-    return jsonResponse({ upserted, rejected, totalOrdinances });
+    try {
+      const upserted = await upsertOrdinances(env.DB, validItems);
+      const totalOrdinances = await countOrdinances(env.DB);
+      return jsonResponse({ upserted, rejected, totalOrdinances });
+    } catch (err) {
+      return jsonResponse(
+        {
+          detail: '자치법규 D1 일괄 적재에 실패했습니다.',
+          error: err instanceof Error ? err.message : String(err),
+        },
+        500
+      );
+    }
   }
 
   const fileUploadMatch = path.match(/^\/api\/admin\/files\/([^/]+)$/);

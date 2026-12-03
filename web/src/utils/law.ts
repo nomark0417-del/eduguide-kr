@@ -141,10 +141,11 @@ export function findLegalBasisForQuery(
 }
 
 function escapeCsvCell(value: string): string {
-  if (/[",\n\r]/.test(value)) {
-    return `"${value.replace(/"/g, '""')}"`;
+  const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  if (/[",\n\r]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
   }
-  return value;
+  return safe;
 }
 
 function formatClauseForCsv(clause: LawClauseRef | null | undefined): string {
@@ -204,8 +205,13 @@ export function filterEducationOrdinances(
   const limit = Math.min(200, Math.max(1, Number(params.limit ?? 50) || 50));
 
   const queryMatched = allOrdinances.filter((ord) => {
-    if (kind && kind !== 'all' && ord.ordinanceKind !== kind) {
-      return false;
+    if (kind && kind !== 'all') {
+      const matchesRuleVariant =
+        kind === '규칙' &&
+        (ord.ordinanceKind === '규칙' || ord.ordinanceKind === '교육규칙');
+      if (!matchesRuleVariant && ord.ordinanceKind !== kind) {
+        return false;
+      }
     }
     if (tokens.length === 0) return true;
     const raw = `${ord.agencyName} ${ord.title} ${ord.ordinanceKind} ${ord.revisionType}`.toLowerCase();

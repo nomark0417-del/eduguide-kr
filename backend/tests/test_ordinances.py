@@ -119,3 +119,60 @@ def test_fetch_education_ordinances_and_bulk_upsert_batching():
             assert len(posted_batches[1]) == 20
 
     asyncio.run(_run())
+
+
+def test_elis_entity_decoding_invalid_date_and_missing_mst_fallback():
+    from app.crawlers.ordinance_crawler import (
+        fetch_education_ordinances,
+        parse_elis_edulaw_html,
+    )
+
+    html = """
+    <table>
+      <tr>
+        <td>부산광역시교육청</td>
+        <td class="a-l"><a href="#">부산 &lsquo;학교/유치원&rsquo; &middot; 돌봄 조례</a></td>
+        <td>조례</td>
+        <td>2026-11-11</td>
+        <td>제정</td>
+      </tr>
+      <tr>
+        <td>부산광역시교육청</td>
+        <td class="a-l"><a onclick="fnSrchDtls('MST=9999');">잘못된 날짜 행</a></td>
+        <td>조례</td>
+        <td>2026/11/11</td>
+        <td>제정</td>
+      </tr>
+    </table>
+    """
+    parsed = parse_elis_edulaw_html(html)
+    assert len(parsed) == 1
+    assert "·" in parsed[0].title
+    assert "/유치원" not in parsed[0].law_go_kr_url
+    assert "%2F" in parsed[0].law_go_kr_url
+
+    seen_pages = []
+
+    def paged_handler(request: httpx.Request) -> httpx.Response:
+        page = request.url.params.get("curPage", "1")
+        seen_pages.append(page)
+        if page == "1":
+            rows = "".join(
+                f'<tr><td class="a-l"><a onclick="fnSrchDtls(\'MST={2000 + i}\');">서울 규칙 {i}</a></td><td>규칙</td><td>2026-10-01</td><td>일부개정</td></tr>'
+                for i in range(10)
+            )
+            return httpx.Response(200, text=f"<table>{rows}</table>")
+        return httpx.Response(200, text="<table></table>")
+
+    async def _run_pages():
+        ords = await fetch_education_ordinances(
+            agency_ids=["seoul"],
+            max_pages=2,
+            page_size=10,
+            transport=httpx.MockTransport(paged_handler),
+        )
+        assert seen_pages == ["1", "2"]
+        assert len(ords) == 10
+
+    asyncio.run(_run_pages())
+

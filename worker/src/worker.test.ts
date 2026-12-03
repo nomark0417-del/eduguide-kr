@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildPaginatedBoardUrl,
+  computeCronRotationSlot,
   detectFormatFromHeaderBytes,
   extractAttachmentLinksFromDetailHtml,
   extractPostBodyExcerpt,
   extractPostLinksFromHtml,
+  fetchRecentOrdinancesFromElis,
   parseContentDispositionFilename,
   parseElisEduLawHtml,
   runCrawlPipeline,
@@ -83,6 +85,14 @@ function createMemoryD1(): D1Database {
     if (norm.startsWith('INSERT INTO ordinances')) {
       const [id, agency_id, , , , promulgation_date, , , , , , payload_json] = params as string[];
       ordinances.set(id, { id, agency_id, promulgation_date, payload_json });
+      return { success: true, meta: emptyMeta };
+    }
+    if (norm.startsWith("DELETE FROM ordinances WHERE id LIKE 'ordin-%-seed-%'")) {
+      for (const key of Array.from(ordinances.keys())) {
+        if (/^ordin-.+-seed-/.test(key)) {
+          ordinances.delete(key);
+        }
+      }
       return { success: true, meta: emptyMeta };
     }
     return { success: true, meta: emptyMeta };
@@ -1348,6 +1358,16 @@ describe('Worker HTTP routes with memory D1', () => {
     expect(rot0).toHaveLength(4);
     expect(rot1).toHaveLength(4);
     expect(rot0.map((b) => b.url)).not.toEqual(rot1.map((b) => b.url));
+
+    // Multi-day scheduled cron at fixed UTC 18:00 must rotate across all 12 boards over 3 days
+    const pickedUrlsOver3Days = new Set<string>();
+    for (let dayOffset = 0; dayOffset < 3; dayOffset += 1) {
+      const fixedHourUtc = Date.UTC(2026, 11, 3 + dayOffset, 18, 0, 0);
+      const slot = computeCronRotationSlot(fixedHourUtc, 0);
+      const chosen = selectBoardsForWorkerRun(seoul.boardUrls, BOARD_LABELS, [], 4, slot);
+      chosen.forEach((b) => pickedUrlsOver3Days.add(b.url));
+    }
+    expect(pickedUrlsOver3Days.size).toBe(12);
   });
 
   it('builds paginated board URLs across all 5 Korean education CMS families', () => {
@@ -1674,5 +1694,178 @@ describe('Worker HTTP routes with memory D1', () => {
     expect(
       ordinSearchJson.items.some((i) => i.lawName.includes('도민감사관') && i.target === 'ordin')
     ).toBe(true);
+  });
+
+  it('decodes Korean HTML entities, avoids polluting D1 with seeds, surfaces D1 write failures, and handles refresh=1 & service lookup', async () => {
+    const entityHtml = `
+      <table><tr>
+        <td>서울특별시교육청</td>
+        <td class="a-l"><a onclick="fnSrchDtls('MST=99001');">서울특별시 &lsquo;학생&middot;교직원&#183;학부모&#xB7;지역사회&rsquo; 협력 조례</a></td>
+        <td>조례</td>
+        <td>2026-12-01</td>
+        <td>제정</td>
+      </tr></table>
+    `;
+    const decoded = parseElisEduLawHtml(entityHtml);
+    expect(decoded).toHaveLength(1);
+    expect(decoded[0].title).toBe('서울특별시 ‘학생·교직원·학부모·지역사회’ 협력 조례');
+
+    // Empty D1 must report sourceMode='seed' without persisting ordin-*-seed-* into D1
+    const env = makeTestEnv();
+    const emptyRes = await worker.fetch(
+      new Request('https://worker.test/api/laws/ordinances?agencyId=jeju'),
+      env,
+      dummyCtx
+    );
+    expect(emptyRes.status).toBe(200);
+    const emptyJson = (await emptyRes.json()) as {
+      sourceMode: string;
+      totalCount: number;
+      items: Array<{ agencyId: string }>;
+    };
+    expect(emptyJson.sourceMode).toBe('seed');
+    expect(emptyJson.totalCount).toBeGreaterThanOrEqual(1);
+    expect(emptyJson.items[0].agencyId).toBe('jeju');
+
+    // Batch > 100 must return 400
+    const overLimit = await worker.fetch(
+      new Request('https://worker.test/api/admin/ordinances/bulk-upsert', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Crawl-Token': 'crawl-secret-ok',
+        },
+        body: JSON.stringify({
+          ordinances: Array.from({ length: 101 }, (_, i) => ({
+            ...decoded[0],
+            id: `ordin-seoul-${i}`,
+          })),
+        }),
+      }),
+      env,
+      dummyCtx
+    );
+    expect(overLimit.status).toBe(400);
+
+    // D1 write failure on bulk-upsert must return 500 rather than silent 200
+    const brokenDb = {
+      prepare: () => ({
+        bind: () => ({
+          first: async () => null,
+          all: async () => ({ success: true, meta: {}, results: [] }),
+          run: async () => {
+            throw new Error('D1_ERROR: table ordinances locked');
+          },
+        }),
+        first: async () => null,
+        all: async () => ({ success: true, meta: {}, results: [] }),
+        run: async () => {
+          throw new Error('D1_ERROR: table ordinances locked');
+        },
+      }),
+      batch: async () => {
+        throw new Error('D1_ERROR: write failed');
+      },
+    } as unknown as D1Database;
+    const failedBulk = await worker.fetch(
+      new Request('https://worker.test/api/admin/ordinances/bulk-upsert', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Crawl-Token': 'crawl-secret-ok',
+        },
+        body: JSON.stringify({ ordinances: decoded }),
+      }),
+      { ...env, DB: brokenDb },
+      dummyCtx
+    );
+    expect(failedBulk.status).toBe(500);
+
+    // Mocked fetch for jeonnam (queries both 7140000 and 8490000) and refresh=1 + service detail
+    const seenOrgs: string[] = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+      if (u.hostname.includes('elis.go.kr')) {
+        const org = u.searchParams.get('org') ?? '';
+        seenOrgs.push(org);
+        if (org === '8490000') {
+          return new Response(
+            `<table><tr><td class="a-l"><a onclick="fnSrchDtls('MST=849001');">전라남도교육청 학교안전 조례</a></td><td>조례</td><td>2026-10-12</td><td>일부개정</td></tr></table>`,
+            { status: 200 }
+          );
+        }
+        return new Response(
+          `<table><tr><td class="a-l"><a onclick="fnSrchDtls('MST=714001');">전남광주통합특별시교육청 독서교육 조례</a></td><td>조례</td><td>2026-11-12</td><td>제정</td></tr></table>`,
+          { status: 200 }
+        );
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const jn = await fetchRecentOrdinancesFromElis({ agencyId: 'jeonnam' });
+      expect(seenOrgs).toContain('7140000');
+      expect(seenOrgs).toContain('8490000');
+      expect(jn).toHaveLength(2);
+
+      const liveRefresh = await worker.fetch(
+        new Request('https://worker.test/api/laws/ordinances?agencyId=jeonnam&refresh=1'),
+        env,
+        dummyCtx
+      );
+      expect(liveRefresh.status).toBe(200);
+      const liveJson = (await liveRefresh.json()) as {
+        sourceMode: string;
+        items: Array<{ id: string }>;
+      };
+      expect(liveJson.sourceMode).toBe('live');
+      expect(liveJson.items.some((i) => i.id === 'ordin-jeonnam-849001')).toBe(true);
+
+      const detailRes = await worker.fetch(
+        new Request('https://worker.test/api/laws/service/ordin/714001'),
+        env,
+        dummyCtx
+      );
+      expect(detailRes.status).toBe(200);
+      const detailJson = (await detailRes.json()) as {
+        target: string;
+        data: { id?: string } | null;
+      };
+      expect(detailJson.target).toBe('ordin');
+      expect(detailJson.data?.id).toBe('ordin-jeonnam-714001');
+
+      // Periodic cron/crawl pipeline with includeOpenGoKr=true also refreshes elis.go.kr within budget
+      seenOrgs.length = 0;
+      await runCrawlPipeline(env.DB, env, {
+        dryRun: false,
+        agencyIds: ['sejong'],
+        maxDocsPerAgency: 1,
+        maxPages: 1,
+        includeOpenGoKr: true,
+      });
+      expect(seenOrgs).toContain('');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // refresh=1 network failure gracefully preserves cached D1 ordinances with sourceMode='d1'
+    globalThis.fetch = (async () => new Response('down', { status: 503 })) as typeof fetch;
+    try {
+      const degradedRefresh = await worker.fetch(
+        new Request('https://worker.test/api/laws/ordinances?agencyId=jeonnam&refresh=1'),
+        env,
+        dummyCtx
+      );
+      expect(degradedRefresh.status).toBe(200);
+      const degradedJson = (await degradedRefresh.json()) as {
+        sourceMode: string;
+        items: Array<{ id: string }>;
+      };
+      expect(degradedJson.sourceMode).toBe('d1');
+      expect(degradedJson.items.some((i) => i.id === 'ordin-jeonnam-714001')).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

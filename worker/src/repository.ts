@@ -340,49 +340,17 @@ export async function setRealtimeCooldown(
     .run();
 }
 
-export async function ensureOrdinancesSeeded(db: D1Database): Promise<void> {
-  try {
-    const countRow = await db
-      .prepare('SELECT COUNT(*) AS cnt FROM ordinances')
-      .first<{ cnt: number }>();
-    if (countRow && Number(countRow.cnt) > 0) {
-      return;
-    }
-    const stmtList: D1PreparedStatement[] = MOCK_EDUCATION_ORDINANCES.map((ord) =>
-      db
-        .prepare(
-          `INSERT OR IGNORE INTO ordinances
-           (id, agency_id, agency_name, title, ordinance_kind, promulgation_date, revision_type, mst_id, law_go_kr_url, elis_url, collected_at, payload_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .bind(
-          ord.id,
-          ord.agencyId,
-          ord.agencyName,
-          ord.title,
-          ord.ordinanceKind,
-          ord.promulgationDate,
-          ord.revisionType,
-          ord.mstId,
-          ord.lawGoKrUrl,
-          ord.elisUrl,
-          ord.collectedAt,
-          JSON.stringify(ord)
-        )
-    );
-    await db.batch(stmtList);
-  } catch {
-    // Graceful fallback if table is not migrated yet
-  }
-}
-
 export async function upsertOrdinances(
   db: D1Database,
   items: EducationOrdinance[]
 ): Promise<number> {
   if (items.length === 0) return 0;
-  try {
-    const stmts = items.map((ord) =>
+  const stmts: D1PreparedStatement[] = [];
+  if (items.some((ord) => !/^ordin-.+-seed-/.test(ord.id))) {
+    stmts.push(db.prepare("DELETE FROM ordinances WHERE id LIKE 'ordin-%-seed-%'"));
+  }
+  for (const ord of items) {
+    stmts.push(
       db
         .prepare(
           `INSERT INTO ordinances
@@ -416,11 +384,9 @@ export async function upsertOrdinances(
           JSON.stringify(ord)
         )
     );
-    await db.batch(stmts);
-    return items.length;
-  } catch {
-    return 0;
   }
+  await db.batch(stmts);
+  return items.length;
 }
 
 export async function countOrdinances(db: D1Database): Promise<number> {
@@ -434,8 +400,10 @@ export async function countOrdinances(db: D1Database): Promise<number> {
   }
 }
 
-export async function loadAllOrdinances(db: D1Database): Promise<EducationOrdinance[]> {
-  await ensureOrdinancesSeeded(db);
+async function loadAllOrdinancesWithSource(db: D1Database): Promise<{
+  items: EducationOrdinance[];
+  sourceMode: 'd1' | 'seed';
+}> {
   try {
     const res = await db
       .prepare(
@@ -446,21 +414,43 @@ export async function loadAllOrdinances(db: D1Database): Promise<EducationOrdina
     const list: EducationOrdinance[] = [];
     for (const row of res.results ?? []) {
       try {
-        list.push(JSON.parse(row.payload_json) as EducationOrdinance);
+        const parsed = JSON.parse(row.payload_json) as EducationOrdinance;
+        if (!/^ordin-.+-seed-/.test(parsed.id)) {
+          list.push(parsed);
+        }
       } catch {
         // Ignore malformed JSON row
       }
     }
-    return list.length > 0 ? list : [...MOCK_EDUCATION_ORDINANCES];
+    return list.length > 0
+      ? { items: list, sourceMode: 'd1' }
+      : { items: [...MOCK_EDUCATION_ORDINANCES], sourceMode: 'seed' };
   } catch {
-    return [...MOCK_EDUCATION_ORDINANCES];
+    return { items: [...MOCK_EDUCATION_ORDINANCES], sourceMode: 'seed' };
   }
+}
+
+export async function loadAllOrdinances(db: D1Database): Promise<EducationOrdinance[]> {
+  const loaded = await loadAllOrdinancesWithSource(db);
+  return loaded.items;
 }
 
 export async function queryOrdinances(
   db: D1Database,
-  params: { agencyId?: string; kind?: string; q?: string; limit?: number } = {}
+  params: { agencyId?: string; kind?: string; q?: string; limit?: number } = {},
+  liveOverride?: EducationOrdinance[]
 ): Promise<OrdinanceListResponse> {
-  const all = await loadAllOrdinances(db);
-  return filterEducationOrdinances(all, params, 'd1');
+  const loaded = await loadAllOrdinancesWithSource(db);
+  if (liveOverride && liveOverride.length > 0) {
+    const seen = new Set<string>();
+    const merged: EducationOrdinance[] = [];
+    for (const item of [...liveOverride, ...loaded.items]) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        merged.push(item);
+      }
+    }
+    return filterEducationOrdinances(merged, params, 'live');
+  }
+  return filterEducationOrdinances(loaded.items, params, loaded.sourceMode);
 }

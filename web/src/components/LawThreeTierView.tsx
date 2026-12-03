@@ -122,11 +122,15 @@ export const LawThreeTierView: React.FC<LawThreeTierViewProps> = ({
   const [ordinKind, setOrdinKind] = useState<string>('all');
   const [ordinancesData, setOrdinancesData] = useState<OrdinanceListResponse | null>(null);
   const [isOrdinLoading, setIsOrdinLoading] = useState(false);
+  const [ordinRefreshNote, setOrdinRefreshNote] = useState<string | null>(null);
+  const ordinSeqRef = useRef(0);
   const rowRefs = useRef<Record<string, HTMLElement | null>>({});
 
   useEffect(() => {
     let cancelled = false;
+    const reqSeq = ++ordinSeqRef.current;
     setIsOrdinLoading(true);
+    setOrdinRefreshNote(null);
     const timer = setTimeout(() => {
       guidelineService
         .listOrdinances({
@@ -136,10 +140,14 @@ export const LawThreeTierView: React.FC<LawThreeTierViewProps> = ({
           limit: 60,
         })
         .then((res) => {
-          if (!cancelled) setOrdinancesData(res);
+          if (!cancelled && reqSeq === ordinSeqRef.current) {
+            setOrdinancesData(res);
+          }
         })
         .finally(() => {
-          if (!cancelled) setIsOrdinLoading(false);
+          if (!cancelled && reqSeq === ordinSeqRef.current) {
+            setIsOrdinLoading(false);
+          }
         });
     }, 180);
     return () => {
@@ -149,7 +157,9 @@ export const LawThreeTierView: React.FC<LawThreeTierViewProps> = ({
   }, [ordinAgencyId, ordinKind, query]);
 
   const handleRefreshOrdinances = () => {
+    const reqSeq = ++ordinSeqRef.current;
     setIsOrdinLoading(true);
+    setOrdinRefreshNote(null);
     guidelineService
       .listOrdinances({
         agencyId: ordinAgencyId,
@@ -158,8 +168,20 @@ export const LawThreeTierView: React.FC<LawThreeTierViewProps> = ({
         limit: 60,
         refresh: true,
       })
-      .then((res) => setOrdinancesData(res))
-      .finally(() => setIsOrdinLoading(false));
+      .then((res) => {
+        if (reqSeq !== ordinSeqRef.current) return;
+        setOrdinancesData(res);
+        if (res.sourceMode !== 'live') {
+          setOrdinRefreshNote(
+            '실시간 elis.go.kr 응답이 지연되어 저장된(캐시/시드) 목록을 표시했습니다.'
+          );
+        }
+      })
+      .finally(() => {
+        if (reqSeq === ordinSeqRef.current) {
+          setIsOrdinLoading(false);
+        }
+      });
   };
 
   useEffect(() => {
@@ -810,10 +832,11 @@ export const LawThreeTierView: React.FC<LawThreeTierViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          {(['all', '조례', '규칙', '훈령', '예규'] as const).map((k) => (
+          {(['all', '조례', '규칙', '훈령', '예규', '고시'] as const).map((k) => (
             <button
               key={k}
               type="button"
+              aria-pressed={ordinKind === k}
               onClick={() => setOrdinKind(k)}
               className={`rounded-full border px-3 py-1 text-xs font-semibold transition-colors ${
                 ordinKind === k
@@ -824,6 +847,11 @@ export const LawThreeTierView: React.FC<LawThreeTierViewProps> = ({
               {k === 'all' ? '전체 구분' : k}
             </button>
           ))}
+          {ordinRefreshNote && (
+            <span className="ml-auto text-[11px] text-amber-800">
+              {ordinRefreshNote}
+            </span>
+          )}
         </div>
 
         {isOrdinLoading && !ordinancesData ? (
@@ -835,45 +863,52 @@ export const LawThreeTierView: React.FC<LawThreeTierViewProps> = ({
             선택한 조건에 해당하는 교육자치법규가 없습니다.
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:grid-cols-3">
-            {ordinancesData.items.slice(0, 24).map((ord) => {
-              const ag = getAgencyById(ord.agencyId);
-              return (
-                <div
-                  key={ord.id}
-                  className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/50 p-3 text-xs hover:border-amber-300 hover:bg-white transition-colors"
-                >
-                  <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="rounded bg-[#1B365D] px-2 py-0.5 text-[10px] font-bold text-white">
-                        {ag.shortName}
-                      </span>
-                      <span className="rounded bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
-                        {ord.ordinanceKind} · {ord.revisionType}
-                      </span>
+          <div className="space-y-2.5">
+            {ordinancesData.totalCount > 24 && (
+              <div className="text-[11px] text-slate-500">
+                검색 결과 {ordinancesData.totalCount}건 중 최신 24건을 표시합니다. 전체 목록은 &ldquo;자치법규 CSV&rdquo; 버튼으로 내려받을 수 있습니다.
+              </div>
+            )}
+            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:grid-cols-3">
+              {ordinancesData.items.slice(0, 24).map((ord) => {
+                const ag = getAgencyById(ord.agencyId);
+                return (
+                  <div
+                    key={ord.id}
+                    className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/50 p-3 text-xs hover:border-amber-300 hover:bg-white transition-colors"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="rounded bg-[#1B365D] px-2 py-0.5 text-[10px] font-bold text-white">
+                          {ag.shortName}
+                        </span>
+                        <span className="rounded bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
+                          {ord.ordinanceKind} · {ord.revisionType}
+                        </span>
+                      </div>
+                      <h4 className="mt-2 font-bold text-slate-900 leading-snug line-clamp-2">
+                        <HighlightText text={ord.title} query={query} />
+                      </h4>
                     </div>
-                    <h4 className="mt-2 font-bold text-slate-900 leading-snug line-clamp-2">
-                      <HighlightText text={ord.title} query={query} />
-                    </h4>
-                  </div>
 
-                  <div className="mt-2.5 pt-2 border-t border-slate-200/70 flex items-center justify-between text-[11px]">
-                    <span className="text-slate-500">
-                      {ord.promulgationDate ? `공포 ${ord.promulgationDate}` : ord.agencyName}
-                    </span>
-                    <a
-                      href={ord.lawGoKrUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-0.5 font-semibold text-blue-700 hover:underline shrink-0"
-                    >
-                      <span>law.go.kr 원문</span>
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
+                    <div className="mt-2.5 pt-2 border-t border-slate-200/70 flex items-center justify-between text-[11px]">
+                      <span className="text-slate-500">
+                        {ord.promulgationDate ? `공포 ${ord.promulgationDate}` : ord.agencyName}
+                      </span>
+                      <a
+                        href={ord.lawGoKrUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-0.5 font-semibold text-blue-700 hover:underline shrink-0"
+                      >
+                        <span>law.go.kr 원문</span>
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
         )}
       </section>
