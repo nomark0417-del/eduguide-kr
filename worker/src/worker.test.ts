@@ -6,6 +6,7 @@ import {
   extractPostBodyExcerpt,
   extractPostLinksFromHtml,
   parseContentDispositionFilename,
+  parseElisEduLawHtml,
   runCrawlPipeline,
   selectBoardsForWorkerRun,
 } from './crawler';
@@ -35,6 +36,7 @@ function createMemoryD1(): D1Database {
   >();
   const batches = new Map<string, { id: string; created_at: string; summary_json: string }>();
   const lawCache = new Map<string, { cache_key: string; expires_at: number; payload_json: string }>();
+  const ordinances = new Map<string, { id: string; agency_id: string; promulgation_date: string; payload_json: string }>();
 
   const execRun = async (sql: string, params: unknown[]) => {
     const norm = sql.replace(/\s+/g, ' ').trim();
@@ -71,6 +73,18 @@ function createMemoryD1(): D1Database {
       lawCache.set(cache_key, { cache_key, expires_at, payload_json });
       return { success: true, meta: emptyMeta };
     }
+    if (norm.startsWith('INSERT OR IGNORE INTO ordinances')) {
+      const [id, agency_id, , , , promulgation_date, , , , , , payload_json] = params as string[];
+      if (!ordinances.has(id)) {
+        ordinances.set(id, { id, agency_id, promulgation_date, payload_json });
+      }
+      return { success: true, meta: emptyMeta };
+    }
+    if (norm.startsWith('INSERT INTO ordinances')) {
+      const [id, agency_id, , , , promulgation_date, , , , , , payload_json] = params as string[];
+      ordinances.set(id, { id, agency_id, promulgation_date, payload_json });
+      return { success: true, meta: emptyMeta };
+    }
     return { success: true, meta: emptyMeta };
   };
 
@@ -103,6 +117,9 @@ function createMemoryD1(): D1Database {
           return (row
             ? { expires_at: row.expires_at, payload_json: row.payload_json }
             : null) as T;
+        }
+        if (norm.startsWith('SELECT COUNT(*) AS cnt FROM ordinances')) {
+          return { cnt: ordinances.size } as T;
         }
         return null as T;
       },
@@ -144,6 +161,16 @@ function createMemoryD1(): D1Database {
           const list = Array.from(guidelines.values())
             .sort((a, b) => b.year - a.year || b.updated_at.localeCompare(a.updated_at))
             .map((r) => ({ doc_json: r.doc_json }));
+          return { success: true, meta: emptyMeta, results: list as T[] };
+        }
+        if (norm.startsWith('SELECT payload_json FROM ordinances')) {
+          const list = Array.from(ordinances.values())
+            .sort(
+              (a, b) =>
+                b.promulgation_date.localeCompare(a.promulgation_date) ||
+                b.id.localeCompare(a.id)
+            )
+            .map((r) => ({ payload_json: r.payload_json }));
           return { success: true, meta: emptyMeta, results: list as T[] };
         }
         return { success: true, meta: emptyMeta, results: [] };
@@ -303,6 +330,7 @@ describe('Worker security and CMS parsing', () => {
   it('allows official public portals including jge.go.kr and blocks internal/private hosts', () => {
     expect(assertPublicUrl('https://www.moe.go.kr/boardCnts/listRenew.do?boardID=316')).toContain('moe.go.kr');
     expect(assertPublicUrl('https://www.jge.go.kr/main/na/ntt/selectNttList.do?mi=1463')).toContain('jge.go.kr');
+    expect(assertPublicUrl('https://www.elis.go.kr/edulaw/eduLawList')).toContain('elis.go.kr');
 
     for (const blocked of [
       'https://edufine.sen.go.kr/secret.hwpx',
@@ -1517,5 +1545,134 @@ describe('Worker HTTP routes with memory D1', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it('parses elis.go.kr edulaw HTML (5-column & 4-column) and serves D1 ordinance upsert, filtering, and search integration', async () => {
+    const unfilteredHtml = `
+      <table>
+        <tr><th>자치단체</th><th>법규명</th><th>법규구분</th><th>공포일자</th><th>제·개정구분</th></tr>
+        <tr>
+          <td>경상남도교육청</td>
+          <td class="a-l"><a href="javascript:void(0)" onclick="fnSrchDtls('/DRF/lawService.do?OC=juminegov&target=ordin&MST=2191075&type=HTML');">경상남도교육청 도민감사관 및 청렴옴부즈만 운영 규정</a></td>
+          <td>훈령</td>
+          <td>2026-12-03</td>
+          <td>일부개정</td>
+        </tr>
+        <tr>
+          <td>전남광주통합특별시교육청</td>
+          <td class="a-l"><a href="javascript:void(0)" onclick="fnSrchDtls('/DRF/lawService.do?OC=juminegov&target=ordin&MST=2190001&type=HTML');">전남광주통합특별시 학원 설립·운영 조례</a></td>
+          <td>조례</td>
+          <td>2026-11-28</td>
+          <td>제정</td>
+        </tr>
+      </table>
+    `;
+    const parsed5 = parseElisEduLawHtml(unfilteredHtml);
+    expect(parsed5).toHaveLength(2);
+    expect(parsed5[0]).toMatchObject({
+      agencyId: 'gyeongnam',
+      title: '경상남도교육청 도민감사관 및 청렴옴부즈만 운영 규정',
+      ordinanceKind: '훈령',
+      promulgationDate: '2026-12-03',
+      mstId: '2191075',
+      lawGoKrUrl: 'https://www.law.go.kr/LSW/ordinInfoP.do?ordinSeq=2191075',
+    });
+    expect(parsed5[1].agencyId).toBe('jeonnam');
+
+    const filtered4Html = `
+      <table>
+        <tr>
+          <td class="a-l"><a href="javascript:void(0)" onclick="fnSrchDtls('/DRF/lawService.do?OC=juminegov&target=ordin&MST=2180959&type=HTML');">서울특별시교육청 학교운영위원회 조례</a></td>
+          <td>조례</td>
+          <td>2026-11-05</td>
+          <td>일부개정</td>
+        </tr>
+      </table>
+    `;
+    const parsed4 = parseElisEduLawHtml(filtered4Html, '서울특별시교육청', 'seoul');
+    expect(parsed4).toHaveLength(1);
+    expect(parsed4[0]).toMatchObject({
+      id: 'ordin-seoul-2180959',
+      agencyId: 'seoul',
+      agencyName: '서울특별시교육청',
+      ordinanceKind: '조례',
+    });
+
+    const env = makeTestEnv();
+    const denied = await worker.fetch(
+      new Request('https://worker.test/api/admin/ordinances/bulk-upsert', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ordinances: parsed5 }),
+      }),
+      env,
+      dummyCtx
+    );
+    expect(denied.status).toBe(403);
+
+    const bulkResp = await worker.fetch(
+      new Request('https://worker.test/api/admin/ordinances/bulk-upsert', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Crawl-Token': 'crawl-secret-ok',
+        },
+        body: JSON.stringify({
+          ordinances: [
+            ...parsed5,
+            ...parsed4,
+            {
+              ...parsed4[0],
+              id: 'bad-ord',
+              lawGoKrUrl: 'https://evil.example.com/bad',
+            },
+          ],
+        }),
+      }),
+      env,
+      dummyCtx
+    );
+    expect(bulkResp.status).toBe(200);
+    const bulkJson = (await bulkResp.json()) as {
+      upserted: number;
+      rejected: Array<{ id?: string }>;
+    };
+    expect(bulkJson.upserted).toBe(3);
+    expect(bulkJson.rejected).toHaveLength(1);
+
+    const listResp = await worker.fetch(
+      new Request(
+        'https://worker.test/api/laws/ordinances?agencyId=seoul&kind=' +
+          encodeURIComponent('조례') +
+          '&q=' +
+          encodeURIComponent('학운위')
+      ),
+      env,
+      dummyCtx
+    );
+    expect(listResp.status).toBe(200);
+    const listJson = (await listResp.json()) as {
+      totalCount: number;
+      items: Array<{ id: string; title: string }>;
+      agencyCounts: Record<string, number>;
+    };
+    expect(listJson.totalCount).toBe(1);
+    expect(listJson.items[0].id).toBe('ordin-seoul-2180959');
+
+    const lawOrdinSearch = await worker.fetch(
+      new Request(
+        'https://worker.test/api/laws/search?target=ordin&query=' +
+          encodeURIComponent('도민감사관')
+      ),
+      env,
+      dummyCtx
+    );
+    expect(lawOrdinSearch.status).toBe(200);
+    const ordinSearchJson = (await lawOrdinSearch.json()) as {
+      items: Array<{ lawName: string; target: string }>;
+    };
+    expect(
+      ordinSearchJson.items.some((i) => i.lawName.includes('도민감사관') && i.target === 'ordin')
+    ).toBe(true);
   });
 });

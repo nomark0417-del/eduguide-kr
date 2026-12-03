@@ -1,5 +1,16 @@
 import { CRAWL_BATCH_SUMMARY, MOCK_GUIDELINES } from '../../web/src/data/mockGuidelines';
-import type { CrawlBatchSummary, GuidelineDocument } from '../../web/src/types/guideline';
+import { MOCK_EDUCATION_ORDINANCES } from '../../web/src/data/mockLaws';
+import type {
+  CrawlBatchSummary,
+  EducationOrdinance,
+  GuidelineDocument,
+  OrdinanceListResponse,
+} from '../../web/src/types/guideline';
+import {
+  expandTokenAliases,
+  normalizeKoreanSearchText,
+  tokenizeQuery,
+} from '../../web/src/utils/koreanText';
 
 const GENERIC_TITLE_STOPWORDS = new Set([
   '지침',
@@ -331,4 +342,169 @@ export async function setRealtimeCooldown(
       JSON.stringify({ agencyId, updatedAt: new Date().toISOString() })
     )
     .run();
+}
+
+export async function ensureOrdinancesSeeded(db: D1Database): Promise<void> {
+  try {
+    const countRow = await db
+      .prepare('SELECT COUNT(*) AS cnt FROM ordinances')
+      .first<{ cnt: number }>();
+    if (countRow && Number(countRow.cnt) > 0) {
+      return;
+    }
+    const stmtList: D1PreparedStatement[] = MOCK_EDUCATION_ORDINANCES.map((ord) =>
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO ordinances
+           (id, agency_id, agency_name, title, ordinance_kind, promulgation_date, revision_type, mst_id, law_go_kr_url, elis_url, collected_at, payload_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          ord.id,
+          ord.agencyId,
+          ord.agencyName,
+          ord.title,
+          ord.ordinanceKind,
+          ord.promulgationDate,
+          ord.revisionType,
+          ord.mstId,
+          ord.lawGoKrUrl,
+          ord.elisUrl,
+          ord.collectedAt,
+          JSON.stringify(ord)
+        )
+    );
+    await db.batch(stmtList);
+  } catch {
+    // Graceful fallback if table is not migrated yet
+  }
+}
+
+export async function upsertOrdinances(
+  db: D1Database,
+  items: EducationOrdinance[]
+): Promise<number> {
+  if (items.length === 0) return 0;
+  try {
+    const stmts = items.map((ord) =>
+      db
+        .prepare(
+          `INSERT INTO ordinances
+           (id, agency_id, agency_name, title, ordinance_kind, promulgation_date, revision_type, mst_id, law_go_kr_url, elis_url, collected_at, payload_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             agency_id = excluded.agency_id,
+             agency_name = excluded.agency_name,
+             title = excluded.title,
+             ordinance_kind = excluded.ordinance_kind,
+             promulgation_date = excluded.promulgation_date,
+             revision_type = excluded.revision_type,
+             mst_id = excluded.mst_id,
+             law_go_kr_url = excluded.law_go_kr_url,
+             elis_url = excluded.elis_url,
+             collected_at = excluded.collected_at,
+             payload_json = excluded.payload_json`
+        )
+        .bind(
+          ord.id,
+          ord.agencyId,
+          ord.agencyName,
+          ord.title,
+          ord.ordinanceKind,
+          ord.promulgationDate,
+          ord.revisionType,
+          ord.mstId,
+          ord.lawGoKrUrl,
+          ord.elisUrl,
+          ord.collectedAt,
+          JSON.stringify(ord)
+        )
+    );
+    await db.batch(stmts);
+    return items.length;
+  } catch {
+    return 0;
+  }
+}
+
+export async function countOrdinances(db: D1Database): Promise<number> {
+  try {
+    const row = await db
+      .prepare('SELECT COUNT(*) AS cnt FROM ordinances')
+      .first<{ cnt: number }>();
+    return Number(row?.cnt ?? 0);
+  } catch {
+    return MOCK_EDUCATION_ORDINANCES.length;
+  }
+}
+
+export async function loadAllOrdinances(db: D1Database): Promise<EducationOrdinance[]> {
+  await ensureOrdinancesSeeded(db);
+  try {
+    const res = await db
+      .prepare(
+        'SELECT payload_json FROM ordinances ORDER BY promulgation_date DESC, id DESC'
+      )
+      .all<{ payload_json: string }>();
+
+    const list: EducationOrdinance[] = [];
+    for (const row of res.results ?? []) {
+      try {
+        list.push(JSON.parse(row.payload_json) as EducationOrdinance);
+      } catch {
+        // Ignore malformed JSON row
+      }
+    }
+    return list.length > 0 ? list : [...MOCK_EDUCATION_ORDINANCES];
+  } catch {
+    return [...MOCK_EDUCATION_ORDINANCES];
+  }
+}
+
+export async function queryOrdinances(
+  db: D1Database,
+  params: { agencyId?: string; kind?: string; q?: string; limit?: number } = {}
+): Promise<OrdinanceListResponse> {
+  const all = await loadAllOrdinances(db);
+  const agencyId = (params.agencyId ?? '').trim();
+  const kind = (params.kind ?? '').trim();
+  const tokens = tokenizeQuery(params.q ?? '');
+  const limit = Math.min(200, Math.max(1, Number(params.limit ?? 50) || 50));
+
+  const queryMatched = all.filter((ord) => {
+    if (kind && kind !== 'all' && ord.ordinanceKind !== kind) {
+      return false;
+    }
+    if (tokens.length === 0) return true;
+    const raw = `${ord.agencyName} ${ord.title} ${ord.ordinanceKind} ${ord.revisionType}`.toLowerCase();
+    const norm = normalizeKoreanSearchText(raw);
+    return tokens.every((tok) => {
+      const lowerTok = tok.toLowerCase();
+      const normTok = normalizeKoreanSearchText(lowerTok);
+      if (raw.includes(lowerTok) || (normTok.length >= 2 && norm.includes(normTok))) {
+        return true;
+      }
+      return expandTokenAliases(lowerTok).some((alias) => {
+        const na = normalizeKoreanSearchText(alias);
+        return raw.includes(alias) || (na.length >= 2 && norm.includes(na));
+      });
+    });
+  });
+
+  const agencyCounts: Record<string, number> = {};
+  for (const ord of queryMatched) {
+    agencyCounts[ord.agencyId] = (agencyCounts[ord.agencyId] ?? 0) + 1;
+  }
+
+  const agencyFiltered =
+    agencyId && agencyId !== 'all'
+      ? queryMatched.filter((ord) => ord.agencyId === agencyId)
+      : queryMatched;
+
+  return {
+    totalCount: agencyFiltered.length,
+    items: agencyFiltered.slice(0, limit),
+    agencyCounts,
+    sourceMode: 'd1',
+  };
 }

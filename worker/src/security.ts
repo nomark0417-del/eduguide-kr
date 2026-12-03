@@ -30,6 +30,7 @@ export const ALLOWED_PUBLIC_ROOT_DOMAINS = [
   'data.go.kr',
   'law.go.kr',
   'open.law.go.kr',
+  'elis.go.kr',
 ] as const;
 
 export const BLOCKED_INTERNAL_TOKENS = [

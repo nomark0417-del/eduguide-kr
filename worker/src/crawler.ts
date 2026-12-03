@@ -4,6 +4,7 @@ import type {
   CrawlRunRequest,
   CrawlRunResponse,
   DocumentSection,
+  EducationOrdinance,
   FileFormat,
   GuidelineCategory,
   GuidelineDocument,
@@ -21,6 +22,7 @@ import {
   loadCrawlDedupIndex,
   saveBatchSummary,
   upsertGuideline,
+  upsertOrdinances,
 } from './repository';
 import { assertPublicUrl, SecurityPolicyError, sha256HexShort } from './security';
 
@@ -1090,6 +1092,181 @@ function mapInstitutionToAgency(instName: string): string {
   return 'moe';
 }
 
+export const ELIS_EDULAW_URL = 'https://www.elis.go.kr/edulaw/eduLawList';
+
+export const ELIS_AGENCY_ORG_CODES: Record<string, string[]> = {
+  seoul: ['7010000'],
+  busan: ['7150000'],
+  daegu: ['7240000'],
+  incheon: ['7310000'],
+  gwangju: ['7380000'],
+  daejeon: ['7430000'],
+  ulsan: ['7480000'],
+  sejong: ['9300000'],
+  gyeonggi: ['7530000'],
+  gangwon: ['7801000'],
+  chungbuk: ['8000000'],
+  chungnam: ['8140000'],
+  jeonbuk: ['8321000'],
+  jeonnam: ['7140000', '8490000'],
+  gyeongbuk: ['8750000'],
+  gyeongnam: ['9010000'],
+  jeju: ['9290000'],
+};
+
+export function mapOrdinanceAgencyNameToId(agencyName: string): string {
+  const clean = (agencyName ?? '').trim();
+  if (!clean) return 'moe';
+  if (clean.includes('전남광주')) return 'jeonnam';
+  const mapping: Array<[string, string]> = [
+    ['서울', 'seoul'],
+    ['부산', 'busan'],
+    ['대구', 'daegu'],
+    ['인천', 'incheon'],
+    ['광주', 'gwangju'],
+    ['대전', 'daejeon'],
+    ['울산', 'ulsan'],
+    ['세종', 'sejong'],
+    ['경기', 'gyeonggi'],
+    ['강원', 'gangwon'],
+    ['충북', 'chungbuk'],
+    ['충청북', 'chungbuk'],
+    ['충남', 'chungnam'],
+    ['충청남', 'chungnam'],
+    ['전북', 'jeonbuk'],
+    ['전라북', 'jeonbuk'],
+    ['전남', 'jeonnam'],
+    ['전라남', 'jeonnam'],
+    ['경북', 'gyeongbuk'],
+    ['경상북', 'gyeongbuk'],
+    ['경남', 'gyeongnam'],
+    ['경상남', 'gyeongnam'],
+    ['제주', 'jeju'],
+    ['교육부', 'moe'],
+  ];
+  for (const [key, id] of mapping) {
+    if (clean.includes(key)) return id;
+  }
+  return 'moe';
+}
+
+function stripTagsClean(fragment: string): string {
+  return decodeHtmlEntities(fragment.replace(/<[^>]+>/g, ' '))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function parseElisEduLawHtml(
+  html: string,
+  defaultAgencyName = '',
+  defaultAgencyId = ''
+): EducationOrdinance[] {
+  const results: EducationOrdinance[] = [];
+  const seen = new Set<string>();
+  const collectedLabel = `${formatKstTimestamp(new Date()).slice(0, 16)} KST`;
+  const rowRe = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
+  let rowMatch: RegExpExecArray | null;
+
+  while ((rowMatch = rowRe.exec(html)) !== null) {
+    const rowHtml = rowMatch[1] ?? '';
+    if (/<th[\s>]/i.test(rowHtml)) continue;
+    const cells = Array.from(rowHtml.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)).map(
+      (m) => m[1] ?? ''
+    );
+    if (cells.length < 4 || cells.length > 6) continue;
+
+    let rawAgency = defaultAgencyName;
+    let titleHtml = '';
+    let kind = '';
+    let pubDate = '';
+    let revType = '';
+
+    if (cells.length >= 5) {
+      rawAgency = stripTagsClean(cells[0]);
+      titleHtml = cells[1];
+      kind = stripTagsClean(cells[2]);
+      pubDate = stripTagsClean(cells[3]);
+      revType = stripTagsClean(cells[4]);
+    } else {
+      titleHtml = cells[0];
+      kind = stripTagsClean(cells[1]);
+      pubDate = stripTagsClean(cells[2]);
+      revType = stripTagsClean(cells[3]);
+    }
+
+    const title = stripTagsClean(titleHtml);
+    if (!title || title === '법규명') continue;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(pubDate)) continue;
+
+    const effectiveAgencyName =
+      rawAgency ||
+      stripTagsClean(title.split(/\s+/)[0] ?? '') ||
+      '시도교육청';
+    const agencyId =
+      defaultAgencyId || mapOrdinanceAgencyNameToId(effectiveAgencyName);
+    const mstMatch = titleHtml.match(/MST=(\d+)/i);
+    const mstId = mstMatch ? mstMatch[1] : '';
+    const lawGoKrUrl = mstId
+      ? `https://www.law.go.kr/LSW/ordinInfoP.do?ordinSeq=${mstId}`
+      : `https://www.law.go.kr/자치법규/${encodeURIComponent(title)}`;
+    const elisUrl = `${ELIS_EDULAW_URL}?srchKwd=${encodeURIComponent(title)}`;
+    const fallbackSlug = title.replace(/[^가-힣a-zA-Z0-9]/g, '').slice(0, 16) || 'item';
+    const id = `ordin-${agencyId}-${mstId || fallbackSlug}`;
+
+    if (seen.has(id)) continue;
+    seen.add(id);
+
+    results.push({
+      id,
+      agencyId,
+      agencyName: effectiveAgencyName,
+      title,
+      ordinanceKind: kind || '기타',
+      promulgationDate: pubDate,
+      revisionType: revType || '기타',
+      mstId: mstId || id,
+      lawGoKrUrl,
+      elisUrl,
+      collectedAt: collectedLabel,
+    });
+  }
+
+  return results;
+}
+
+export async function fetchRecentOrdinancesFromElis(options: {
+  agencyId?: string;
+  query?: string;
+  page?: number;
+  pageSize?: number;
+} = {}): Promise<EducationOrdinance[]> {
+  assertPublicUrl(ELIS_EDULAW_URL);
+  const url = new URL(ELIS_EDULAW_URL);
+  const agencyId = (options.agencyId ?? '').trim();
+  const orgCodes = agencyId && agencyId !== 'all' ? ELIS_AGENCY_ORG_CODES[agencyId] : undefined;
+  const orgCode = orgCodes?.[0];
+  if (orgCode) {
+    url.searchParams.set('org', orgCode);
+  }
+  const q = (options.query ?? '').trim();
+  if (q) {
+    url.searchParams.set('srchKwd', q);
+  }
+  url.searchParams.set('curPage', String(Math.max(1, options.page ?? 1)));
+  url.searchParams.set('pageSize', String(Math.min(100, Math.max(10, options.pageSize ?? 50))));
+
+  const resp = await fetchWithTimeout(url.toString(), {
+    redirect: 'follow',
+    headers: { 'User-Agent': CRAWLER_USER_AGENT },
+  });
+  if (!resp.ok) {
+    return [];
+  }
+  const html = await resp.text();
+  const agencyName = agencyId ? getAgencyById(agencyId).name : '';
+  return parseElisEduLawHtml(html, agencyName, agencyId && agencyId !== 'all' ? agencyId : '');
+}
+
 function readXmlTag(block: string, tagName: string): string {
   const match = block.match(
     new RegExp(`<${tagName}[^>]*>([\\s\\S]*?)</${tagName}>`, 'i')
@@ -1798,6 +1975,22 @@ export async function runCrawlPipeline(
           `open.go.kr API 호출 실패: ${err instanceof Error ? err.message : String(err)}`
         );
       }
+    }
+  }
+
+  if (includeOpenGoKr && outboundFetches < MAX_OUTBOUND_FETCHES) {
+    try {
+      outboundFetches += 1;
+      const ordPage = ((started.getUTCHours() + targetAgencies.length) % 3) + 1;
+      const recentOrds = await fetchRecentOrdinancesFromElis({
+        page: ordPage,
+        pageSize: 50,
+      });
+      if (recentOrds.length > 0) {
+        await upsertOrdinances(db, recentOrds);
+      }
+    } catch {
+      // Optional periodic ordinance sync is best-effort
     }
   }
 
