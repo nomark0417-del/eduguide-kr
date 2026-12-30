@@ -1,0 +1,24 @@
+--- a/.github/workflows/daily-bulk-crawl.yml
++++ b/.github/workflows/daily-bulk-crawl.yml
+@@ -33,6 +33,10 @@
+     timeout-minutes: 25
+     strategy:
+       fail-fast: false
++      # 6개 샤드가 동시에 Worker → D1 일괄 적재를 밀어넣으면 D1 쓰기 대기가 쌓여
++      # HTTP 503(Cloudflare 오류 페이지)이 발생한다. 최대 3개 샤드씩 2개 물결로 나눠
++      # 동시 쓰기 수를 절반으로 줄인다. 503이 다시 보이면 2로 더 낮춘다.
++      max-parallel: 3
+       matrix:
+         include:
+           - shard_label: central-capital-south
+@@ -115,6 +119,10 @@
+             --max-docs-per-agency "$MAX_DOCS" \
+             --batch-size 5 \
+             --delay 0.1 \
++            --retry-max-attempts 6 \
++            --retry-base-delay 2 \
++            --retry-max-delay 30 \
++            --write-start-jitter-seconds 25 \
+             --no-sync-ordinances \
+             --skip-batch-summary
+ 

@@ -98,6 +98,7 @@ npm --prefix web run build
 - **수동 Python 대량 본문 수집:** `.\scripts\run-python-bulk-crawl.ps1` (`-Agencies`, `-MaxPages`, `-MaxDocsPerAgency`, `-MaxFileMb`, `-BackfillR2` 지원).
 - **기본 무료 저장/서빙 모드 (R2 미사용):** 별도 카드 등록이나 Cloudflare R2 활성화 없이도 **D1 풀텍스트 저장 · 기관 원본 스트리밍 프록시 · 해외 차단 기관 7초 타임아웃 본문 텍스트 폴백**으로 모든 검색·미리보기·다운로드·일일 자동 수집 기능이 오류 없이 동작합니다.
 - **Cloudflare R2 원본 바이너리 캐시 (선택 활성화):** 추후 R2를 활성화(결제 수단 등록 후 월 10GB 무료 구간)해 사용하려는 경우에만 `.\scripts\setup-r2-storage.ps1`을 실행하면 `eduguide-files` 버킷 생성, `wrangler.jsonc` 바인딩 활성화, Worker 배포 및 기존 문서 원본 R2 백필이 자동 진행됩니다(미활성 상태에서 실행 시 오류 없이 현재 D1 모드로 안전 종료).
+- **D1 503(일시 과부하) 대응:** 6개 샤드가 동시에 Worker → D1 일괄 적재를 밀어넣으면 Cloudflare가 `HTTP 503`(HTML 오류 페이지)을 돌려줍니다. 이에 따라 매트릭스 잡은 `max-parallel: 3`(2개 물결)으로 동시 쓰기를 절반으로 줄이고, Python 쪽은 `429/500/502/503/504`·네트워크 오류에 대해 지수 백오프 + 지터로 최대 6회(2·4·8·16·30초, `Retry-After` 헤더 존중) 재시도합니다. 한 배치가 재시도를 모두 소진해도 나머지 배치는 계속 적재하고 종료 코드 1로 실패를 알리므로, 미적재 분은 다음 실행에서 자동 보완됩니다. 조정 옵션: `--retry-max-attempts`, `--retry-base-delay`, `--retry-max-delay`, `--write-start-jitter-seconds`. 실패 로그에는 상태 코드·`cf-ray`·`server`·`content-type`·HTML 본문 요약(Cloudflare 오류 코드 포함)이 한 줄로 남습니다.
 - **배포 워크플로:** `.github/workflows/deploy.yml`
   - `main` 브랜치 `push` / `pull_request` / 수동(`workflow_dispatch`) 실행 시 `verify` 잡이 Worker/Web 타입체크·테스트·프로덕션 빌드 및 Wrangler 드라이런 번들 검증을 수행합니다.
   - `main` 브랜치 `push` 및 수동 실행 시 `deploy` 잡이 `CLOUDFLARE_API_TOKEN`·`CLOUDFLARE_ACCOUNT_ID` 시크릿으로 원격 D1 마이그레이션(`eduguide-db --remote`), Worker 배포, `/health` 라이브 점검까지 자동 실행합니다.
