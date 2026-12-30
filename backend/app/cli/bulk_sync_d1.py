@@ -1,9 +1,11 @@
 import argparse
 import asyncio
 import contextlib
+import dataclasses
 import datetime as dt
 import inspect
 import os
+import random
 import re
 import sys
 from pathlib import Path
@@ -34,6 +36,205 @@ from app.services.pipeline import build_sections_from_text, classify_category
 
 KST_TZ = dt.timezone(dt.timedelta(hours=9))
 DEFAULT_WORKER_URL = "https://eduguide-kr.nomark0417.workers.dev"
+
+# Cloudflare Edge/D1 는 샤드가 동시에 쓰기를 몰릴 때 간헐적으로 5xx(HTML 오류 페이지)를 돌려줍니다.
+# 아래 상태 코드는 같은 요청을 다시 보내면 성공할 수 있는 일시적 오류로 취급합니다.
+RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+DEFAULT_RETRY_MAX_ATTEMPTS = 6
+DEFAULT_RETRY_BASE_DELAY_SECONDS = 2.0
+DEFAULT_RETRY_MAX_DELAY_SECONDS = 30.0
+DEFAULT_RETRY_JITTER_RATIO = 0.5
+ERROR_PREVIEW_CHARS = 220
+
+aio_sleep = asyncio.sleep
+
+
+@dataclasses.dataclass(frozen=True)
+class RetryPolicy:
+    """D1 일괄 적재 재시도 정책 (지수 백오프 + 지터)."""
+
+    max_attempts: int = DEFAULT_RETRY_MAX_ATTEMPTS
+    base_delay: float = DEFAULT_RETRY_BASE_DELAY_SECONDS
+    max_delay: float = DEFAULT_RETRY_MAX_DELAY_SECONDS
+    jitter_ratio: float = DEFAULT_RETRY_JITTER_RATIO
+
+    def normalized(self) -> "RetryPolicy":
+        return RetryPolicy(
+            max_attempts=max(1, int(self.max_attempts)),
+            base_delay=max(0.0, float(self.base_delay)),
+            max_delay=max(0.0, float(self.max_delay)),
+            jitter_ratio=min(1.0, max(0.0, float(self.jitter_ratio))),
+        )
+
+
+def compute_retry_delay(
+    attempt: int,
+    policy: RetryPolicy,
+    retry_after: Optional[float] = None,
+    rand: Optional[Any] = None,
+) -> float:
+    """지수 백오프(2^n)에 ±jitter_ratio 비율의 지터를 더한 대기 시간(초)을 계산합니다.
+
+    - 상한 max_delay 는 지터를 더한 뒤에도 넘지 않습니다(폭주 방지).
+    - 응답 헤더 Retry-After 가 있으면 그 값 이상으로 기다립니다(상한 적용).
+    """
+    pol = policy.normalized()
+    step = max(1, int(attempt))
+    raw = min(pol.max_delay, pol.base_delay * (2 ** (step - 1)))
+    span = raw * pol.jitter_ratio
+    rng = rand if callable(rand) else random.random
+    delay = (raw - span) + (2 * span * rng())
+    if retry_after is not None and retry_after > 0:
+        delay = max(delay, min(float(retry_after), pol.max_delay))
+    return round(max(0.0, min(pol.max_delay, delay)), 3)
+
+
+def _parse_retry_after(resp: httpx.Response) -> Optional[float]:
+    """Retry-After 헤더를 초 단위 숫자로 해석합니다(HTTP-date 형식은 무시)."""
+    raw = (resp.headers.get("retry-after") or "").strip()
+    if not raw:
+        return None
+    try:
+        seconds = float(raw)
+    except ValueError:
+        return None
+    return seconds if seconds >= 0 else None
+
+
+def _redact_secrets(text: str) -> str:
+    """로그에 남기기 전 토큰/시크릿으로 보이는 값을 가립니다."""
+    keyed = re.sub(
+        r'(?i)("[a-z0-9_-]*(?:token|secret|authorization|api[_-]?key)[a-z0-9_-]*"\s*:\s*")[^"]*"',
+        r'\1***"',
+        text,
+    )
+    return re.sub(
+        r"(?i)\b((?:x-crawl-token|crawl_admin_token|token|secret|authorization|api[_-]?key)\s*[:=]\s*)[^\s\"',;}]+",
+        r"\1***",
+        keyed,
+    )
+
+
+def _summarize_error_body(resp: httpx.Response) -> str:
+    """Cloudflare 오류 페이지(HTML)에서 원인 파악에 필요한 최소 정보만 남깁니다."""
+    try:
+        body = resp.text or ""
+    except Exception:  # noqa: BLE001 - 본문 디코딩 실패는 요약에서 무시
+        return "(본문 읽기 실패)"
+    snippet = body[:8000]
+    content_type = (resp.headers.get("content-type") or "").lower()
+    if "html" in content_type or snippet.lstrip().lower().startswith("<!doctype"):
+        title_match = re.search(r"<title[^>]*>(.*?)</title>", snippet, re.IGNORECASE | re.DOTALL)
+        title = re.sub(r"\s+", " ", title_match.group(1)).strip() if title_match else ""
+        code_match = re.search(
+            r"(?:error(?:\s*code)?|cloudflare error|cause)[^0-9]{0,20}(\d{3,4})",
+            snippet,
+            re.IGNORECASE,
+        )
+        code = code_match.group(1) if code_match else ""
+        text = re.sub(r"<script\b.*?</script>|<style\b.*?</style>", " ", snippet, flags=re.IGNORECASE | re.DOTALL)
+        text = re.sub(r"<[^>]+>", " ", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        parts = []
+        if code:
+            parts.append(f"CF오류코드={code}")
+        if title:
+            parts.append(f"title={title}")
+        if text:
+            parts.append(f"본문={text[:ERROR_PREVIEW_CHARS]}")
+        return " · ".join(parts) or "(HTML 본문 요약 없음)"
+    compact = re.sub(r"\s+", " ", snippet).strip()
+    return compact[:ERROR_PREVIEW_CHARS] or "(본문 없음)"
+
+
+def describe_response_for_log(resp: httpx.Response) -> str:
+    """상태 코드·CF-Ray·서버·본문 요약을 한 줄 디버깅 문자열로 만듭니다(시크릿은 가림)."""
+    headers = resp.headers
+    fields = [f"HTTP {resp.status_code}"]
+    cf_ray = headers.get("cf-ray")
+    if cf_ray:
+        fields.append(f"cf-ray={cf_ray}")
+    server = headers.get("server")
+    if server:
+        fields.append(f"server={server}")
+    content_type = (headers.get("content-type") or "").split(";")[0].strip()
+    if content_type:
+        fields.append(f"content-type={content_type}")
+    retry_after = _parse_retry_after(resp)
+    if retry_after is not None:
+        fields.append(f"retry-after={retry_after:g}s")
+    summary = _redact_secrets(_summarize_error_body(resp))
+    fields.append(summary)
+    return " · ".join(fields)
+
+
+async def _request_with_retry(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    headers: Optional[Dict[str, str]] = None,
+    json_body: Optional[Dict[str, Any]] = None,
+    content: Optional[bytes] = None,
+    policy: Optional[RetryPolicy] = None,
+    batch_label: str = "",
+) -> httpx.Response:
+    """일시적 오류(429/500/502/503/504·네트워크)를 지수 백오프+지터로 재시도합니다.
+
+    마지막 시도의 응답(또는 예외)을 그대로 돌려주므로 호출부가 상태 코드를 판단합니다.
+    """
+    pol = (policy or RetryPolicy()).normalized()
+    last_resp: Optional[httpx.Response] = None
+    last_exc: Optional[Exception] = None
+    label = batch_label or f"{method} {url}"
+    for attempt in range(1, pol.max_attempts + 1):
+        try:
+            resp = await client.request(
+                method,
+                url,
+                headers=headers,
+                json=json_body,
+                content=content,
+            )
+        except httpx.RequestError as exc:
+            last_exc = exc
+            last_resp = None
+            if attempt >= pol.max_attempts:
+                break
+            wait_sec = compute_retry_delay(attempt, pol)
+            print(
+                f"[재시도 대기] {label} 네트워크 오류({type(exc).__name__}: {exc})로 "
+                f"{wait_sec:.1f}초 후 재시도 ({attempt}/{pol.max_attempts})",
+                flush=True,
+            )
+            await aio_sleep(wait_sec)
+            continue
+
+        last_exc = None
+        last_resp = resp
+        retryable = resp.status_code in RETRYABLE_STATUS_CODES
+        if not retryable or attempt >= pol.max_attempts:
+            if retryable:
+                print(
+                    f"[재시도 소진] {label} · 시도 {attempt}/{pol.max_attempts} · "
+                    f"{describe_response_for_log(resp)}",
+                    flush=True,
+                )
+            return resp
+        wait_sec = compute_retry_delay(
+            attempt, pol, retry_after=_parse_retry_after(resp)
+        )
+        print(
+            f"[재시도 대기] {label} · 시도 {attempt}/{pol.max_attempts} · "
+            f"{describe_response_for_log(resp)} · {wait_sec:.1f}초 후 재시도",
+            flush=True,
+        )
+        await aio_sleep(wait_sec)
+
+    if last_resp is not None:
+        return last_resp
+    assert last_exc is not None
+    raise last_exc
 
 
 def _compute_next_daily_kst_0300(now_kst: dt.datetime) -> str:
@@ -270,18 +471,23 @@ async def _upload_binary_to_r2(
     doc_id: str,
     raw_bytes: bytes,
     file_format: str,
+    retry_policy: Optional[RetryPolicy] = None,
 ) -> Tuple[bool, str]:
-    resp = await client.put(
+    resp = await _request_with_retry(
+        client,
+        "PUT",
         f"{base_url}/api/admin/files/{quote(doc_id, safe='')}?kind=original",
         headers={
             "Content-Type": _content_type_for_format(file_format),
             "X-Crawl-Token": admin_token,
         },
         content=raw_bytes,
+        policy=retry_policy,
+        batch_label=f"R2 업로드 {doc_id}",
     )
     if resp.status_code == 200:
         return True, ""
-    return False, f"HTTP {resp.status_code}: {resp.text[:160]}"
+    return False, describe_response_for_log(resp)
 
 
 async def _post_bulk_upsert_with_retry(
@@ -289,45 +495,31 @@ async def _post_bulk_upsert_with_retry(
     url: str,
     admin_token: str,
     payload: Dict[str, Any],
-    max_attempts: int = 3,
+    max_attempts: int = DEFAULT_RETRY_MAX_ATTEMPTS,
     batch_label: str = "",
+    retry_policy: Optional[RetryPolicy] = None,
 ) -> httpx.Response:
-    last_resp: Optional[httpx.Response] = None
-    last_exc: Optional[Exception] = None
-    for attempt in range(1, max_attempts + 1):
-        try:
-            resp = await client.post(
-                url,
-                headers={
-                    "Content-Type": "application/json",
-                    "X-Crawl-Token": admin_token,
-                },
-                json=payload,
-            )
-            if resp.status_code not in (429, 502, 503, 504):
-                return resp
-            last_resp = resp
-            if attempt < max_attempts:
-                wait_sec = 2**attempt
-                print(
-                    f"[재시도 대기] {batch_label} HTTP {resp.status_code} 응답으로 {wait_sec}초 후 재시도 ({attempt}/{max_attempts})",
-                    flush=True,
-                )
-                await asyncio.sleep(wait_sec)
-        except httpx.RequestError as exc:
-            last_exc = exc
-            if attempt < max_attempts:
-                wait_sec = 2**attempt
-                print(
-                    f"[재시도 대기] {batch_label} 네트워크 오류({exc})로 {wait_sec}초 후 재시도 ({attempt}/{max_attempts})",
-                    flush=True,
-                )
-                await asyncio.sleep(wait_sec)
-
-    if last_resp is not None:
-        return last_resp
-    assert last_exc is not None
-    raise last_exc
+    """관리자 API(JSON POST)를 재시도 정책과 함께 호출합니다."""
+    policy = retry_policy or RetryPolicy()
+    if max_attempts != DEFAULT_RETRY_MAX_ATTEMPTS:
+        policy = RetryPolicy(
+            max_attempts=max_attempts,
+            base_delay=policy.base_delay,
+            max_delay=policy.max_delay,
+            jitter_ratio=policy.jitter_ratio,
+        )
+    return await _request_with_retry(
+        client,
+        "POST",
+        url,
+        headers={
+            "Content-Type": "application/json",
+            "X-Crawl-Token": admin_token,
+        },
+        json_body=payload,
+        policy=policy,
+        batch_label=batch_label,
+    )
 
 
 async def sync_ordinances_to_worker(
@@ -336,6 +528,7 @@ async def sync_ordinances_to_worker(
     admin_token: str,
     ordinances: List[EducationOrdinance],
     chunk_size: int = 100,
+    retry_policy: Optional[RetryPolicy] = None,
 ) -> Tuple[int, int]:
     """Upload collected education ordinances in chunks <= 100 to /api/admin/ordinances/bulk-upsert."""
     if not ordinances:
@@ -357,6 +550,7 @@ async def sync_ordinances_to_worker(
             admin_token,
             payload,
             batch_label=f"자치법규 배치 {idx + 1}/{total_chunks}",
+            retry_policy=retry_policy,
         )
         resp.raise_for_status()
         res_json = resp.json()
@@ -385,7 +579,10 @@ async def run_bulk_sync(
     skip_batch_summary: bool = False,
     finalize_only: bool = False,
     shard_agencies: str = "",
+    retry_policy: Optional[RetryPolicy] = None,
+    write_start_jitter_seconds: float = 0.0,
 ) -> int:
+    retry_policy = (retry_policy or RetryPolicy()).normalized()
     base_url = worker_url.rstrip("/")
     admin_token = os.environ.get("CRAWL_ADMIN_TOKEN", "").strip()
     if not dry_run and not admin_token:
@@ -705,6 +902,7 @@ async def run_bulk_sync(
     r2_uploaded_count = 0
     r2_failed_count = 0
     uploaded_r2_ids: set[str] = set()
+    failed_batches: List[str] = []
 
     if finalize_only and not dry_run:
         now_kst = dt.datetime.now(KST_TZ)
@@ -732,10 +930,11 @@ async def run_bulk_sync(
                     ),
                 },
                 batch_label="최종 배치 요약 갱신",
+                retry_policy=retry_policy,
             )
             if resp.status_code != 200:
                 print(
-                    f"[오류] 최종 배치 요약 갱신 실패 (HTTP {resp.status_code}): {resp.text[:300]}",
+                    f"[오류] 최종 배치 요약 갱신 실패 · {describe_response_for_log(resp)}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -764,6 +963,14 @@ async def run_bulk_sync(
         )
 
         async with httpx.AsyncClient(timeout=60.0) as client:
+            if write_start_jitter_seconds > 0 and total_chunks > 0:
+                start_jitter = random.uniform(0.0, float(write_start_jitter_seconds))
+                print(
+                    f"[동시성 완화] 샤드 간 D1 쓰기 충돌을 줄이려고 {start_jitter:.1f}초 대기 후 적재를 시작합니다.",
+                    flush=True,
+                )
+                await aio_sleep(start_jitter)
+
             for chunk_idx in range(total_chunks):
                 start = chunk_idx * chunk_size
                 chunk = prepared_docs[start : start + chunk_size]
@@ -783,17 +990,19 @@ async def run_bulk_sync(
                     admin_token,
                     payload,
                     batch_label=f"배치 {chunk_idx + 1}/{total_chunks}",
+                    retry_policy=retry_policy,
                 )
                 if resp.status_code != 200:
+                    # 한 배치가 재시도를 모두 소진해도 나머지 배치는 계속 적재해 부분 진전을 남깁니다.
+                    # 종료 코드는 아래서 1로 돌려주므로 실패는 워크플로에서 그대로 드러납니다.
+                    detail = describe_response_for_log(resp)
+                    failed_batches.append(f"배치 {chunk_idx + 1}/{total_chunks} · {detail}")
                     print(
-                        f"[오류] D1 일괄 적재 실패 (배치 {chunk_idx + 1}/{total_chunks}, HTTP {resp.status_code}): {resp.text[:300]}",
+                        f"[오류] D1 일괄 적재 실패 (배치 {chunk_idx + 1}/{total_chunks}) · {detail}",
                         file=sys.stderr,
                         flush=True,
                     )
-                    if ordinance_task is not None and not ordinance_task.done():
-                        ordinance_task.cancel()
-                        await asyncio.gather(ordinance_task, return_exceptions=True)
-                    return 1
+                    continue
                 res_json = resp.json()
                 total_upserted += int(res_json.get("upserted", 0))
                 total_superseded += int(res_json.get("supersededCount", 0))
@@ -811,7 +1020,13 @@ async def run_bulk_sync(
                 async def _upload_one(doc_id: str, raw_bytes: bytes, fmt: str) -> Tuple[str, bool, str]:
                     async with r2_sem:
                         ok, err_detail = await _upload_binary_to_r2(
-                            client, base_url, admin_token, doc_id, raw_bytes, fmt
+                            client,
+                            base_url,
+                            admin_token,
+                            doc_id,
+                            raw_bytes,
+                            fmt,
+                            retry_policy=retry_policy,
                         )
                         return doc_id, ok, err_detail
 
@@ -882,6 +1097,7 @@ async def run_bulk_sync(
                             doc_id,
                             raw_bytes,
                             detected_fmt or fmt,
+                            retry_policy=retry_policy,
                         )
                         if ok:
                             r2_uploaded_count += 1
@@ -906,6 +1122,7 @@ async def run_bulk_sync(
                         base_url=base_url,
                         admin_token=admin_token,
                         ordinances=collected_ords,
+                        retry_policy=retry_policy,
                     )
                 print(
                     f"[자치법규 D1 동기화] 수집 {len(collected_ords)}건 -> 적재 {ordinance_upserted}건 (거부 {ordinance_rejected}건)",
@@ -938,12 +1155,13 @@ async def run_bulk_sync(
                         admin_token,
                         {"reports": report_payload[i : i + 200]},
                         batch_label="게시판 헬스 리포트",
+                        retry_policy=retry_policy,
                     )
                     if h_resp.status_code == 200:
                         health_reported += int(h_resp.json().get("recorded", 0))
                     else:
                         print(
-                            f"[게시판 헬스 경고] HTTP {h_resp.status_code}: {h_resp.text[:160]}",
+                            f"[게시판 헬스 경고] {describe_response_for_log(h_resp)}",
                             flush=True,
                         )
         except Exception as exc:
@@ -952,6 +1170,11 @@ async def run_bulk_sync(
     r2_summary_line = (
         f"  - R2 바이너리 업로드: 성공 {r2_uploaded_count}건, 실패 {r2_failed_count}건\n"
         if (r2_enabled or backfill_r2)
+        else ""
+    )
+    failed_summary_line = (
+        f"  - 실패 배치 {len(failed_batches)}건: " + " | ".join(failed_batches) + "\n"
+        if failed_batches
         else ""
     )
     ordin_summary_line = (
@@ -966,10 +1189,19 @@ async def run_bulk_sync(
         f"  - D1 반영 결과: 적재 {total_upserted}건, 자동폐지 {total_superseded}건, 거부 {total_rejected}건\n"
         f"{ordin_summary_line}"
         f"{r2_summary_line}"
+        f"{failed_summary_line}"
         f"  - 건너뜀/오류: 기존 본문중복 {skipped_fulltext}건, 포맷미지원 {skipped_unsupported}건, 다운로드오류 {download_errors}건, 게시판오류 {len(crawl_errors)}건\n"
         f"  - 현재 원격 D1 전체 문서 수: {last_total_docs}건",
         flush=True,
     )
+    if failed_batches:
+        print(
+            f"[오류] D1 일괄 적재 배치 {len(failed_batches)}건이 재시도 후에도 실패했습니다. "
+            f"다음 실행에서 미적재 문서가 자동으로 보완됩니다.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
     return 0
 
 
@@ -1046,6 +1278,30 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="게시판 크롤링 없이 원격 D1 기준 최종 batchSummary(+자치법규)만 갱신합니다.",
     )
+    parser.add_argument(
+        "--retry-max-attempts",
+        type=int,
+        default=DEFAULT_RETRY_MAX_ATTEMPTS,
+        help="D1 관리자 API 일시 오류(429/500/502/503/504) 시 최대 시도 횟수 (기본 6)",
+    )
+    parser.add_argument(
+        "--retry-base-delay",
+        type=float,
+        default=DEFAULT_RETRY_BASE_DELAY_SECONDS,
+        help="재시도 지수 백오프 기준 대기 초 (기본 2.0 → 2·4·8·16·30초 + 지터)",
+    )
+    parser.add_argument(
+        "--retry-max-delay",
+        type=float,
+        default=DEFAULT_RETRY_MAX_DELAY_SECONDS,
+        help="재시도 대기 상한 초 (기본 30)",
+    )
+    parser.add_argument(
+        "--write-start-jitter-seconds",
+        type=float,
+        default=0.0,
+        help="샤드 간 D1 쓰기 충돌 완화용 시작 지터 최대 초 (워크플로에서 25 권장, 기본 0)",
+    )
     return parser.parse_args(argv)
 
 
@@ -1072,6 +1328,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             skip_batch_summary=args.skip_batch_summary,
             finalize_only=args.finalize_only,
             shard_agencies=args.shard_agencies,
+            write_start_jitter_seconds=args.write_start_jitter_seconds,
+            retry_policy=RetryPolicy(
+                max_attempts=args.retry_max_attempts,
+                base_delay=args.retry_base_delay,
+                max_delay=args.retry_max_delay,
+            ),
         )
     )
 
